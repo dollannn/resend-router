@@ -126,9 +126,10 @@ impl AddressRecord {
     /// Applies one signal. Returns true when this was the address's first hard bounce.
     ///
     /// States: a complaint is permanent. A hard bounce or a suppression makes an `ok` address
-    /// `bounced`. A delivery that happened after the last hard bounce and the last suppression
-    /// makes a `bounced` address `ok` again (someone removed it from Resend's suppression list
-    /// and it worked).
+    /// `bounced`, unless it is older than the address's last delivery. A delivery that happened
+    /// after the last hard bounce and the last suppression makes a `bounced` address `ok`
+    /// again (someone removed it from Resend's suppression list and it worked). The result does
+    /// not depend on the order in which the events arrive.
     pub fn apply(&mut self, signal: Signal, at: OffsetDateTime) -> bool {
         self.first_seen_at = self.first_seen_at.min(at);
         self.last_event_at = self.last_event_at.max(at);
@@ -149,7 +150,7 @@ impl AddressRecord {
                 let first = self.hard_bounces == 0;
                 self.hard_bounces += 1;
                 self.last_hard_bounce_at = max_time(self.last_hard_bounce_at, at);
-                if self.state == AddressState::Ok {
+                if self.state == AddressState::Ok && !self.delivered_after(at) {
                     self.state = AddressState::Bounced;
                 }
                 first
@@ -167,13 +168,18 @@ impl AddressRecord {
             Signal::Suppressed => {
                 self.suppressions += 1;
                 self.last_suppressed_at = max_time(self.last_suppressed_at, at);
-                if self.state == AddressState::Ok {
+                if self.state == AddressState::Ok && !self.delivered_after(at) {
                     self.state = AddressState::Bounced;
                 }
                 false
             }
-            Signal::Sent | Signal::Seen => false,
+            Signal::Sent => false,
         }
+    }
+
+    fn delivered_after(&self, at: OffsetDateTime) -> bool {
+        self.last_delivered_at
+            .is_some_and(|delivered| delivered > at)
     }
 }
 
@@ -230,7 +236,7 @@ impl DomainRecord {
             Signal::SoftBounce => self.soft_bounces += 1,
             Signal::Complaint => self.complaints += 1,
             // Suppression is address state only: it must not feed the learning rule.
-            Signal::Sent | Signal::Seen | Signal::Suppressed => {}
+            Signal::Sent | Signal::Suppressed => {}
         }
     }
 
@@ -337,6 +343,38 @@ mod tests {
         assert_eq!(domain.hard_bounces, 0);
         assert_eq!(domain.hard_bounced_addresses, 0);
         assert_eq!(domain.learned_state(false), DomainState::Ok);
+    }
+
+    #[test]
+    fn a_bounce_older_than_the_last_delivery_does_not_mark_the_address() {
+        for signal in [Signal::HardBounce, Signal::Suppressed] {
+            // Delivery first, then an older bounce arrives late.
+            let mut late_bounce = AddressRecord::new(t(0));
+            late_bounce.apply(Signal::Delivered, t(5));
+            late_bounce.apply(signal, t(3));
+            assert_eq!(
+                late_bounce.state,
+                AddressState::Ok,
+                "{signal:?} arriving late"
+            );
+
+            // The bounce first, then the newer delivery.
+            let mut in_order = AddressRecord::new(t(0));
+            in_order.apply(signal, t(3));
+            assert_eq!(in_order.state, AddressState::Bounced);
+            in_order.apply(Signal::Delivered, t(5));
+            assert_eq!(in_order.state, AddressState::Ok, "{signal:?} in order");
+
+            // A bounce newer than the delivery marks it, in either order.
+            let mut newer_last = AddressRecord::new(t(0));
+            newer_last.apply(Signal::Delivered, t(3));
+            newer_last.apply(signal, t(5));
+            assert_eq!(newer_last.state, AddressState::Bounced);
+            let mut newer_first = AddressRecord::new(t(0));
+            newer_first.apply(signal, t(5));
+            newer_first.apply(Signal::Delivered, t(3));
+            assert_eq!(newer_first.state, AddressState::Bounced);
+        }
     }
 
     #[test]

@@ -85,7 +85,9 @@ pub async fn backfill_once(
                         &event,
                     )
                     .await?;
-                    facts_recorded += outcome.inserted as i64;
+                    if outcome == store::RecordOutcome::Recorded {
+                        facts_recorded += 1;
+                    }
                 }
                 Err(_) => unparsable += 1,
             }

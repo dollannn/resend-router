@@ -53,9 +53,6 @@ pub enum Signal {
     Complaint,
     /// `email.suppressed`: the address is on the account's suppression list.
     Suppressed,
-    /// Another outbound event (opened, clicked, delayed, failed, scheduled): it marks the
-    /// address as seen but changes no counter.
-    Seen,
 }
 
 impl Signal {
@@ -67,31 +64,31 @@ impl Signal {
             Signal::SoftBounce => "soft_bounce",
             Signal::Complaint => "complaint",
             Signal::Suppressed => "suppressed",
-            Signal::Seen => "seen",
         }
     }
 }
 
 impl IntelEvent {
-    /// `None` for events that say nothing about mail we sent: inbound mail
-    /// (`email.received`) and non-email events (domains, contacts, ...).
+    /// `None` for events that carry no signal and leave no fact: opens, clicks, delays,
+    /// failures, scheduling, inbound mail (`email.received`) and non-email events.
     pub fn signal(&self) -> Option<Signal> {
-        let event_type = self.event_type.as_deref()?;
-        if !event_type.starts_with("email.") || event_type == "email.received" {
-            return None;
-        }
-
-        Some(match event_type {
-            "email.sent" => Signal::Sent,
-            "email.delivered" => Signal::Delivered,
-            "email.complained" => Signal::Complaint,
-            "email.suppressed" => Signal::Suppressed,
-            "email.bounced" => match classify_bounce(self.bounce_type.as_deref()) {
+        match self.event_type.as_deref()? {
+            "email.sent" => Some(Signal::Sent),
+            "email.delivered" => Some(Signal::Delivered),
+            "email.complained" => Some(Signal::Complaint),
+            "email.suppressed" => Some(Signal::Suppressed),
+            "email.bounced" => Some(match classify_bounce(self.bounce_type.as_deref()) {
                 BounceClass::Hard => Signal::HardBounce,
-                BounceClass::Soft => Signal::SoftBounce,
-            },
-            _ => Signal::Seen,
-        })
+                BounceClass::Soft | BounceClass::Unknown => Signal::SoftBounce,
+            }),
+            _ => None,
+        }
+    }
+
+    /// An `email.bounced` whose type is missing or not one Resend documents.
+    pub fn has_unknown_bounce_type(&self) -> bool {
+        self.event_type.as_deref() == Some("email.bounced")
+            && classify_bounce(self.bounce_type.as_deref()) == BounceClass::Unknown
     }
 }
 
@@ -99,13 +96,15 @@ impl IntelEvent {
 pub enum BounceClass {
     Hard,
     Soft,
+    /// Missing or undocumented: treated as soft.
+    Unknown,
 }
 
-/// `Permanent` is a hard bounce; `Transient`, `Temporary` and `Undetermined` are soft. Resend
-/// documents `email.bounced` as "permanently rejected", so a missing or unrecognised type is
-/// treated as hard.
+/// Only `Permanent` is a hard bounce. `Transient`, `Temporary` and `Undetermined` are soft; a
+/// missing or other type is `Unknown`, which counts as soft.
 pub fn classify_bounce(bounce_type: Option<&str>) -> BounceClass {
     match bounce_type.map(str::trim) {
+        Some(value) if value.eq_ignore_ascii_case("permanent") => BounceClass::Hard,
         Some(value)
             if value.eq_ignore_ascii_case("transient")
                 || value.eq_ignore_ascii_case("temporary")
@@ -113,8 +112,35 @@ pub fn classify_bounce(bounce_type: Option<&str>) -> BounceClass {
         {
             BounceClass::Soft
         }
-        _ => BounceClass::Hard,
+        _ => BounceClass::Unknown,
     }
+}
+
+static UNKNOWN_BOUNCE_TYPES_SEEN: std::sync::Mutex<
+    Option<std::collections::HashMap<String, time::Date>>,
+> = std::sync::Mutex::new(None);
+
+/// Logs one `warn` per unknown bounce type value per UTC day.
+pub fn warn_unknown_bounce_type(event: &IntelEvent) {
+    let value = event
+        .bounce_type
+        .as_deref()
+        .map(|value| value.chars().take(40).collect::<String>())
+        .unwrap_or_else(|| "<missing>".to_string());
+    let today = OffsetDateTime::now_utc().date();
+    let mut seen = match UNKNOWN_BOUNCE_TYPES_SEEN.lock() {
+        Ok(seen) => seen,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    let seen = seen.get_or_insert_with(Default::default);
+    if seen.get(&value) == Some(&today) {
+        return;
+    }
+    seen.insert(value.clone(), today);
+    tracing::warn!(
+        bounce_type = %value,
+        "email.bounced with an unknown bounce type; counted as a soft bounce"
+    );
 }
 
 pub fn parse_event(body: &[u8]) -> AppResult<IntelEvent> {
@@ -210,7 +236,15 @@ mod tests {
         assert_eq!(classify_bounce(Some("Transient")), BounceClass::Soft);
         assert_eq!(classify_bounce(Some("Temporary")), BounceClass::Soft);
         assert_eq!(classify_bounce(Some("Undetermined")), BounceClass::Soft);
-        assert_eq!(classify_bounce(None), BounceClass::Hard);
+        assert_eq!(classify_bounce(None), BounceClass::Unknown);
+        assert_eq!(classify_bounce(Some("Weird")), BounceClass::Unknown);
+
+        let missing = parse_event(
+            br#"{"type":"email.bounced","data":{"from":"a@stable.se","to":["b@example.com"],"bounce":{}}}"#,
+        )
+        .unwrap();
+        assert_eq!(missing.signal(), Some(Signal::SoftBounce));
+        assert!(missing.has_unknown_bounce_type());
     }
 
     #[test]
@@ -230,7 +264,20 @@ mod tests {
         assert_eq!(received.signal(), None);
         assert_eq!(contact.signal(), None);
         assert!(contact.recipients.is_empty());
-        assert_eq!(delayed.signal(), Some(Signal::Seen));
+        assert_eq!(delayed.signal(), None);
+        for event_type in [
+            "email.opened",
+            "email.clicked",
+            "email.failed",
+            "email.scheduled",
+        ] {
+            let event = parse_event(
+                format!(r#"{{"type":"{event_type}","data":{{"to":["b@example.com"]}}}}"#)
+                    .as_bytes(),
+            )
+            .unwrap();
+            assert_eq!(event.signal(), None, "{event_type}");
+        }
 
         let suppressed = parse_event(
             br#"{"type":"email.suppressed","data":{"from":"a@stable.se","to":["b@example.com"],"suppressed":{"type":"OnAccountSuppressionList"}}}"#,

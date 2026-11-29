@@ -787,3 +787,77 @@ async fn text_from_an_unparsable_address_is_never_returned() {
 
     app.cleanup().await;
 }
+
+#[tokio::test]
+async fn several_recipients_teach_nothing_about_addresses_and_count_once() {
+    let app = app().await;
+    let body = serde_json::to_vec(&serde_json::json!({
+        "type": "email.bounced",
+        "created_at": "2026-11-29T10:00:00.000Z",
+        "data": {
+            "email_id": "made-up-multi",
+            "from": SENDER,
+            "to": ["a@multi.example", "b@multi.example", "c@multi.example"],
+            "bounce": { "type": "Permanent", "subType": "General", "message": "made-up" }
+        }
+    }))
+    .unwrap();
+    assert!(app.post_webhook("msg_multi", &body).await.is_success());
+    app.settle().await;
+
+    for local in ["a", "b", "c"] {
+        let check = app.check(&format!("{local}@multi.example"), "signup").await;
+        assert_verdict(&check, "allow", &[]);
+        assert_eq!(check["address"]["known"], false);
+        assert_eq!(check["domain"]["hard_bounces"], 0);
+    }
+    assert_eq!(
+        app.db
+            .count(
+                "SELECT hard_bounces FROM intel_sender_daily WHERE sender_domain = 'stable.example'"
+            )
+            .await,
+        1,
+        "the sender's day counts the event once"
+    );
+    assert_eq!(
+        app.db
+            .count("SELECT count(*) FROM intel_facts WHERE recipient_count = 3 AND recipient_hash IS NULL")
+            .await,
+        1
+    );
+
+    app.cleanup().await;
+}
+
+#[tokio::test]
+async fn a_bounce_without_a_known_type_is_soft() {
+    let app = app().await;
+    app.send_event(
+        "email.bounced",
+        SENDER,
+        "typeless@customer.example",
+        Some("SomethingNew"),
+    )
+    .await;
+    let body = serde_json::to_vec(&serde_json::json!({
+        "type": "email.bounced",
+        "created_at": "2026-11-29T10:00:00.000Z",
+        "data": { "from": SENDER, "to": ["typeless@customer.example"], "bounce": {} }
+    }))
+    .unwrap();
+    assert!(app.post_webhook("msg_typeless", &body).await.is_success());
+    app.settle().await;
+
+    let check = app.check("typeless@customer.example", "signup").await;
+    assert_verdict(&check, "allow", &[]);
+    assert_eq!(check["address"]["hard_bounces"], 0);
+    assert_eq!(
+        app.db
+            .count("SELECT count(*) FROM intel_facts WHERE signal = 'soft_bounce'")
+            .await,
+        2
+    );
+
+    app.cleanup().await;
+}

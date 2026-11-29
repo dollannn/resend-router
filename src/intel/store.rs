@@ -1,15 +1,15 @@
-//! Intelligence tables. Every write for one fact (the fact row, the address, the domain and
+//! Intelligence tables. Every write for one event (the fact row, the address, the domain and
 //! the sender's day) happens in one transaction, and only when the fact row is new, so a
-//! redelivered webhook (same `svix-id`) changes nothing.
+//! redelivered webhook (same `svix-id`, within the facts' retention) changes nothing.
 
 use super::{
     address::{AddressHasher, parse_recipient},
     dns::{MAX_MX_HOSTS_STORED, MAX_SPF_STORED, MailRecords},
-    event::{IntelEvent, Signal},
+    event::{IntelEvent, Signal, warn_unknown_bounce_type},
     learning::{AddressRecord, AddressState, DomainRecord, ManualAction, effective_domain_state},
     lists::lists,
 };
-use crate::{error::AppResult, resend::extract_email_domain};
+use crate::error::AppResult;
 use sqlx::{FromRow, PgPool, Postgres, Transaction};
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -29,17 +29,28 @@ impl Origin {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct RecordOutcome {
-    pub inserted: usize,
-    pub duplicates: usize,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecordOutcome {
+    Recorded,
+    /// The same `svix-id` was recorded before.
+    Duplicate,
+    /// Opens, clicks, inbound mail and the like leave no fact.
+    NoSignal,
 }
 
-struct Recipient {
-    domain: Option<String>,
-    hash: Option<String>,
+/// Longest stored values of the free-text fields Resend sends.
+const MAX_EVENT_TYPE_LEN: usize = 64;
+const MAX_BOUNCE_FIELD_LEN: usize = 64;
+const MAX_EMAIL_ID_LEN: usize = 128;
+
+fn cap(value: Option<&str>, max: usize) -> Option<String> {
+    value.map(|value| value.chars().take(max).collect())
 }
 
+/// Records one event: one fact row, and in the same transaction the sender's day and, when
+/// the event has exactly one recipient, that address and its domain. With several recipients
+/// Resend does not say which one bounced or complained, so nothing is learned about any of
+/// them. Nothing is written for an event without a signal or a `svix-id` seen before.
 pub async fn record_event(
     pool: &PgPool,
     hasher: &AddressHasher,
@@ -48,72 +59,35 @@ pub async fn record_event(
     origin: Origin,
     event: &IntelEvent,
 ) -> AppResult<RecordOutcome> {
-    let recipients = if event.recipients.is_empty() {
-        vec![Recipient {
-            domain: None,
-            hash: None,
-        }]
-    } else {
-        event
-            .recipients
-            .iter()
-            .map(|raw| match parse_recipient(raw) {
-                Some(address) => Recipient {
-                    domain: Some(address.domain().to_string()),
-                    hash: Some(hasher.hash(&address)),
-                },
-                None => Recipient {
-                    domain: extract_email_domain(raw),
-                    hash: None,
-                },
-            })
-            .collect()
+    let Some(signal) = event.signal() else {
+        return Ok(RecordOutcome::NoSignal);
+    };
+    if event.has_unknown_bounce_type() {
+        warn_unknown_bounce_type(event);
+    }
+    let at = event.event_at.unwrap_or(received_at);
+
+    let (recipient_domain, recipient_hash) = match event.recipients.as_slice() {
+        [raw] => match parse_recipient(raw) {
+            Some(address) => (
+                Some(address.domain().to_string()),
+                Some(hasher.hash(&address)),
+            ),
+            None => (None, None),
+        },
+        _ => (None, None),
     };
 
-    let mut outcome = RecordOutcome::default();
-    for (index, recipient) in recipients.iter().enumerate() {
-        if record_fact(
-            pool,
-            svix_id,
-            index as i32,
-            recipient,
-            received_at,
-            origin,
-            event,
-        )
-        .await?
-        {
-            outcome.inserted += 1;
-        } else {
-            outcome.duplicates += 1;
-        }
-    }
-
-    Ok(outcome)
-}
-
-async fn record_fact(
-    pool: &PgPool,
-    svix_id: &str,
-    recipient_index: i32,
-    recipient: &Recipient,
-    received_at: OffsetDateTime,
-    origin: Origin,
-    event: &IntelEvent,
-) -> AppResult<bool> {
-    let signal = event.signal();
-    let at = event.event_at.unwrap_or(received_at);
     let mut transaction = pool.begin().await?;
-
     let inserted = sqlx::query_scalar::<_, Uuid>(
         r#"
         INSERT INTO intel_facts (
             id,
             source_svix_id,
-            recipient_index,
             event_type,
             signal,
             sender_domain,
+            recipient_count,
             recipient_domain,
             recipient_hash,
             resend_email_id,
@@ -123,21 +97,21 @@ async fn record_fact(
             received_at,
             origin
         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
-        ON CONFLICT (source_svix_id, recipient_index) DO NOTHING
+        ON CONFLICT (source_svix_id) DO NOTHING
         RETURNING id
         "#,
     )
     .bind(Uuid::new_v4())
     .bind(svix_id)
-    .bind(recipient_index)
-    .bind(event.event_type.as_deref())
-    .bind(signal.map(Signal::as_str))
+    .bind(cap(event.event_type.as_deref(), MAX_EVENT_TYPE_LEN))
+    .bind(signal.as_str())
     .bind(event.sender_domain.as_deref())
-    .bind(recipient.domain.as_deref())
-    .bind(recipient.hash.as_deref())
-    .bind(event.email_id.as_deref())
-    .bind(event.bounce_type.as_deref())
-    .bind(event.bounce_subtype.as_deref())
+    .bind(i32::try_from(event.recipients.len()).unwrap_or(i32::MAX))
+    .bind(recipient_domain.as_deref())
+    .bind(recipient_hash.as_deref())
+    .bind(cap(event.email_id.as_deref(), MAX_EMAIL_ID_LEN))
+    .bind(cap(event.bounce_type.as_deref(), MAX_BOUNCE_FIELD_LEN))
+    .bind(cap(event.bounce_subtype.as_deref(), MAX_BOUNCE_FIELD_LEN))
     .bind(event.event_at)
     .bind(received_at)
     .bind(origin.as_str())
@@ -146,31 +120,29 @@ async fn record_fact(
 
     if inserted.is_none() {
         transaction.rollback().await?;
-        return Ok(false);
+        return Ok(RecordOutcome::Duplicate);
     }
 
-    if let Some(signal) = signal {
-        if let (Some(hash), Some(domain)) = (&recipient.hash, &recipient.domain) {
-            let (new_address, first_hard_bounce) =
-                update_address(&mut transaction, hash, domain, signal, at).await?;
-            update_domain(
-                &mut transaction,
-                domain,
-                signal,
-                at,
-                new_address,
-                first_hard_bounce,
-            )
-            .await?;
-        }
+    if let (Some(hash), Some(domain)) = (&recipient_hash, &recipient_domain) {
+        let (new_address, first_hard_bounce) =
+            update_address(&mut transaction, hash, domain, signal, at).await?;
+        update_domain(
+            &mut transaction,
+            domain,
+            signal,
+            at,
+            new_address,
+            first_hard_bounce,
+        )
+        .await?;
+    }
 
-        if let Some(sender_domain) = &event.sender_domain {
-            update_sender_day(&mut transaction, sender_domain, signal, at).await?;
-        }
+    if let Some(sender_domain) = &event.sender_domain {
+        update_sender_day(&mut transaction, sender_domain, signal, at).await?;
     }
 
     transaction.commit().await?;
-    Ok(true)
+    Ok(RecordOutcome::Recorded)
 }
 
 #[derive(Debug, FromRow)]
@@ -400,7 +372,7 @@ async fn update_sender_day(
         Signal::SoftBounce => counts[3] = 1,
         Signal::Complaint => counts[4] = 1,
         // Suppressed sends are not sends and do not count toward the bounce rate.
-        Signal::Seen | Signal::Suppressed => return Ok(()),
+        Signal::Suppressed => return Ok(()),
     }
 
     sqlx::query(

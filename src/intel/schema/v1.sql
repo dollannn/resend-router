@@ -2,15 +2,16 @@
 -- enabled, under an advisory lock, and recorded in intel_schema_version. Idempotent.
 
 
--- One row per recipient of every verified webhook (normally one recipient per event).
+-- One row per verified webhook that carries a signal (sent, delivered, bounced, complained,
+-- suppressed), deduplicated on svix-id. recipient_domain / recipient_hash are set only when the
+-- event has exactly one recipient. Deleted after 35 days.
 CREATE TABLE IF NOT EXISTS intel_facts (
     id uuid PRIMARY KEY,
-    source_svix_id text NOT NULL,
-    recipient_index integer NOT NULL CHECK (recipient_index >= 0),
-    event_type text,
-    -- What the event means for deliverability; NULL for inbound and non-email events.
-    signal text CHECK (signal IN ('sent', 'delivered', 'hard_bounce', 'soft_bounce', 'complaint', 'seen')),
+    source_svix_id text NOT NULL UNIQUE,
+    event_type text NOT NULL,
+    signal text NOT NULL CHECK (signal IN ('sent', 'delivered', 'hard_bounce', 'soft_bounce', 'complaint', 'suppressed')),
     sender_domain text,
+    recipient_count integer NOT NULL CHECK (recipient_count >= 0),
     recipient_domain text,
     recipient_hash text,
     resend_email_id text,
@@ -19,12 +20,9 @@ CREATE TABLE IF NOT EXISTS intel_facts (
     event_at timestamptz,
     received_at timestamptz NOT NULL,
     occurred_at timestamptz GENERATED ALWAYS AS (COALESCE(event_at, received_at)) STORED,
-    origin text NOT NULL CHECK (origin IN ('webhook', 'backfill')),
-    UNIQUE (source_svix_id, recipient_index)
+    origin text NOT NULL CHECK (origin IN ('webhook', 'backfill'))
 );
 
-CREATE INDEX IF NOT EXISTS intel_facts_recipient_hash_idx ON intel_facts (recipient_hash);
-CREATE INDEX IF NOT EXISTS intel_facts_sender_occurred_idx ON intel_facts (sender_domain, occurred_at);
 CREATE INDEX IF NOT EXISTS intel_facts_occurred_idx ON intel_facts (occurred_at);
 
 CREATE TABLE IF NOT EXISTS intel_addresses (
@@ -130,10 +128,6 @@ ALTER TABLE intel_addresses
     ADD COLUMN IF NOT EXISTS suppressions bigint NOT NULL DEFAULT 0 CHECK (suppressions >= 0),
     ADD COLUMN IF NOT EXISTS last_suppressed_at timestamptz;
 
-ALTER TABLE intel_facts DROP CONSTRAINT IF EXISTS intel_facts_signal_check;
-ALTER TABLE intel_facts ADD CONSTRAINT intel_facts_signal_check CHECK (
-    signal IN ('sent', 'delivered', 'hard_bounce', 'soft_bounce', 'complaint', 'suppressed', 'seen')
-);
 
 
 CREATE INDEX IF NOT EXISTS intel_addresses_last_event_idx ON intel_addresses (last_event_at);

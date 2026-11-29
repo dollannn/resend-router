@@ -70,7 +70,8 @@ pub async fn run(
                         deleted_facts = outcome.facts,
                         deleted_addresses = outcome.addresses,
                         deleted_dns_rows = outcome.dns_rows,
-                        retention_days = prune::INTEL_RETENTION_DAYS,
+                        fact_retention_days = prune::FACT_RETENTION_DAYS,
+                        address_retention_days = prune::ADDRESS_RETENTION_DAYS,
                         "email intelligence retention finished"
                     ),
                     Err(error) => tracing::error!(%error, "email intelligence retention failed"),

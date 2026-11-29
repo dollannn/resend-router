@@ -83,9 +83,8 @@ impl Intel {
         match recorded {
             Ok(Ok(outcome)) => tracing::debug!(
                 resend_event_type = event.event_type.as_deref(),
-                facts_inserted = outcome.inserted,
-                facts_duplicate = outcome.duplicates,
-                "recorded email intelligence facts"
+                outcome = ?outcome,
+                "recorded email intelligence fact"
             ),
             Ok(Err(error)) => tracing::error!(
                 %error,

@@ -5,8 +5,11 @@ use crate::error::AppResult;
 use sqlx::PgPool;
 use time::{Duration, OffsetDateTime};
 
-/// Facts older than this, and addresses with no event for this long, are deleted.
-pub const INTEL_RETENTION_DAYS: i64 = 395;
+/// Facts older than this (by event time) are deleted. Deduplication of a replayed event lasts
+/// as long.
+pub const FACT_RETENTION_DAYS: i64 = 35;
+/// Addresses with no event for this long are deleted.
+pub const ADDRESS_RETENTION_DAYS: i64 = 395;
 /// DNS cache rows neither read nor refreshed for this long are deleted.
 pub const DNS_CACHE_IDLE_DAYS: i64 = 30;
 const PRUNE_BATCH: i64 = 1_000;
@@ -19,8 +22,6 @@ pub struct PruneOutcome {
 }
 
 pub async fn prune(pool: &PgPool, now: OffsetDateTime) -> AppResult<PruneOutcome> {
-    let retention_cutoff = now - Duration::days(INTEL_RETENTION_DAYS);
-
     let facts = delete_in_batches(
         pool,
         r#"
@@ -32,7 +33,7 @@ pub async fn prune(pool: &PgPool, now: OffsetDateTime) -> AppResult<PruneOutcome
             LIMIT $2
         )
         "#,
-        retention_cutoff,
+        now - Duration::days(FACT_RETENTION_DAYS),
     )
     .await?;
 
@@ -48,7 +49,7 @@ pub async fn prune(pool: &PgPool, now: OffsetDateTime) -> AppResult<PruneOutcome
             FOR UPDATE SKIP LOCKED
         )
         "#,
-        retention_cutoff,
+        now - Duration::days(ADDRESS_RETENTION_DAYS),
     )
     .await?;
 

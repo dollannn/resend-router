@@ -77,14 +77,8 @@ async fn no_address_is_stored_in_clear() {
     .unwrap();
     assert_eq!(hashes.len(), 1, "display name and plain form hash alike");
     assert_eq!(hashes[0].len(), 64);
-    assert_eq!(app.db.count("SELECT count(*) FROM intel_facts").await, 4);
-    // The inbound event is a fact but not an outbound address.
-    assert_eq!(
-        app.db
-            .count("SELECT count(*) FROM intel_facts WHERE signal IS NULL")
-            .await,
-        1
-    );
+    // The inbound event carries no signal and leaves no fact.
+    assert_eq!(app.db.count("SELECT count(*) FROM intel_facts").await, 3);
     assert_eq!(
         app.db.count("SELECT count(*) FROM intel_addresses").await,
         1
@@ -151,6 +145,7 @@ async fn backfill_records_existing_events_once() {
         )
         .await;
     }
+    // Valid JSON but no Resend signal: scanned, leaves no fact.
     store_routed_event(&app.db, "msg_old_bad", b"{\"not\": \"resend\"}", now).await;
 
     let (_tx, shutdown) = watch::channel(false);
@@ -159,23 +154,41 @@ async fn backfill_records_existing_events_once() {
         first,
         BackfillResult::Completed {
             events_scanned: 4,
-            facts_recorded: 4,
+            facts_recorded: 3,
             unparsable: 0
         }
     );
+    let counters = |pool: sqlx::PgPool| async move {
+        sqlx::query_as::<_, (i64, i64, i64)>(
+            "SELECT (SELECT count(*) FROM intel_facts), (SELECT sum(hard_bounces)::bigint FROM intel_addresses), (SELECT hard_bounces FROM intel_domains WHERE domain = 'old-bounces.example')",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+    };
+    let after_first = counters(app.db.pool.clone()).await;
+    assert_eq!(after_first, (3, 3, 3));
+
+    // Idempotent over the same events, not merely because of the marker row: remove the
+    // marker and run it again.
+    sqlx::query("DELETE FROM intel_backfill")
+        .execute(&app.db.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        backfill::backfill_once(&intel, &shutdown).await.unwrap(),
+        BackfillResult::Completed {
+            events_scanned: 4,
+            facts_recorded: 0,
+            unparsable: 0
+        }
+    );
+    assert_eq!(counters(app.db.pool.clone()).await, after_first);
     assert_eq!(
         backfill::backfill_once(&intel, &shutdown).await.unwrap(),
         BackfillResult::AlreadyDone
     );
 
-    // Live delivery of an event the backfill already saw changes nothing.
-    let replay = event_body(
-        "email.bounced",
-        SENDER,
-        "a@old-bounces.example",
-        Some("Permanent"),
-    );
-    store_routed_event(&app.db, "msg_old_0_copy", &replay, now).await;
     let body = app.check("new@old-bounces.example", "signup").await;
     assert_eq!(body["verdict"], "refuse");
     assert_eq!(common::reasons(&body), vec!["domain_blocked"]);
@@ -183,7 +196,7 @@ async fn backfill_records_existing_events_once() {
         app.db
             .count("SELECT count(*) FROM intel_facts WHERE origin = 'backfill'")
             .await,
-        4
+        3
     );
 
     app.cleanup().await;
@@ -409,13 +422,14 @@ async fn intelligence_retention_prunes_old_facts_idle_addresses_and_idle_dns_row
     app.send_event("email.delivered", SENDER, "recent@retained.example", None)
         .await;
 
-    // The bounce and its address are 396 days old; the delivery is 394 days old.
-    for (signal, days) in [("hard_bounce", 396), ("delivered", 394)] {
+    // The bounce fact is 36 days old and its address idle for 396 days; the delivery fact is
+    // 34 days old and its address idle for 394 days.
+    for (signal, fact_days, address_days) in [("hard_bounce", 36, 396), ("delivered", 34, 394)] {
         sqlx::query(
             "UPDATE intel_facts SET event_at = now() - make_interval(days => $2) WHERE signal = $1",
         )
         .bind(signal)
-        .bind(days)
+        .bind(fact_days)
         .execute(&app.db.pool)
         .await
         .unwrap();
@@ -428,7 +442,7 @@ async fn intelligence_retention_prunes_old_facts_idle_addresses_and_idle_dns_row
             "#,
         )
         .bind(signal)
-        .bind(days)
+        .bind(address_days)
         .execute(&app.db.pool)
         .await
         .unwrap();
@@ -459,7 +473,10 @@ async fn intelligence_retention_prunes_old_facts_idle_addresses_and_idle_dns_row
             dns_rows: 1
         }
     );
-    assert_eq!(prune::INTEL_RETENTION_DAYS, 395);
+    assert_eq!(
+        (prune::FACT_RETENTION_DAYS, prune::ADDRESS_RETENTION_DAYS),
+        (35, 395)
+    );
 
     let signals = sqlx::query_scalar::<_, String>("SELECT signal FROM intel_facts")
         .fetch_all(&app.db.pool)

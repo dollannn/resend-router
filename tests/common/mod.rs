@@ -380,6 +380,10 @@ impl TestApp {
         assert!(status.is_success(), "webhook answered {status}");
     }
 
+    /// Waits until every accepted webhook has been recorded. (Recording is synchronous for now;
+    /// this keeps tests independent of how it is done.)
+    pub async fn settle(&self) {}
+
     pub async fn check_with_token(
         &self,
         token: Option<&str>,
