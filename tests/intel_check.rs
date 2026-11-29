@@ -516,3 +516,61 @@ async fn response_has_exactly_the_contract_fields() {
 
     app.cleanup().await;
 }
+
+#[tokio::test]
+async fn suppressed_address_is_refused_without_feeding_rates_or_learning() {
+    let app = app().await;
+    let domain = "suppressed.example";
+
+    for local in ["a", "b", "c"] {
+        app.send_event(
+            "email.suppressed",
+            SENDER,
+            &format!("{local}@{domain}"),
+            None,
+        )
+        .await;
+    }
+
+    let body = app.check(&format!("a@{domain}"), "signup").await;
+    assert_verdict(&body, "refuse", &["address_hard_bounced"]);
+    assert_eq!(body["address"]["known"], true);
+    assert_eq!(body["address"]["hard_bounces"], 0);
+    assert_eq!(body["domain"]["hard_bounces"], 0);
+    assert_verdict(
+        &app.check(&format!("a@{domain}"), "system").await,
+        "refuse",
+        &["address_hard_bounced"],
+    );
+
+    // Three suppressed addresses do not make the domain suspect or blocked.
+    assert_verdict(
+        &app.check(&format!("other@{domain}"), "signup").await,
+        "allow",
+        &[],
+    );
+    // Not a send and not a bounce for the sender's numbers.
+    assert_eq!(
+        app.db
+            .count("SELECT count(*) FROM intel_sender_daily")
+            .await,
+        0
+    );
+    assert_eq!(
+        app.db
+            .count("SELECT count(*) FROM intel_facts WHERE signal = 'suppressed'")
+            .await,
+        3
+    );
+
+    // A later delivery clears it, as for a hard bounce.
+    app.send_event("email.delivered", SENDER, &format!("a@{domain}"), None)
+        .await;
+    assert_verdict(
+        &app.check(&format!("a@{domain}"), "signup").await,
+        "allow",
+        &[],
+    );
+
+    app.cleanup().await;
+}

@@ -35,8 +35,10 @@ pub enum Signal {
     HardBounce,
     SoftBounce,
     Complaint,
-    /// Another outbound event (opened, clicked, delayed, suppressed, failed, scheduled): it
-    /// marks the address as seen but changes no counter.
+    /// `email.suppressed`: the address is on the account's suppression list.
+    Suppressed,
+    /// Another outbound event (opened, clicked, delayed, failed, scheduled): it marks the
+    /// address as seen but changes no counter.
     Seen,
 }
 
@@ -48,6 +50,7 @@ impl Signal {
             Signal::HardBounce => "hard_bounce",
             Signal::SoftBounce => "soft_bounce",
             Signal::Complaint => "complaint",
+            Signal::Suppressed => "suppressed",
             Signal::Seen => "seen",
         }
     }
@@ -66,6 +69,7 @@ impl IntelEvent {
             "email.sent" => Signal::Sent,
             "email.delivered" => Signal::Delivered,
             "email.complained" => Signal::Complaint,
+            "email.suppressed" => Signal::Suppressed,
             "email.bounced" => match classify_bounce(self.bounce_type.as_deref()) {
                 BounceClass::Hard => Signal::HardBounce,
                 BounceClass::Soft => Signal::SoftBounce,
@@ -211,6 +215,12 @@ mod tests {
         assert_eq!(contact.signal(), None);
         assert!(contact.recipients.is_empty());
         assert_eq!(delayed.signal(), Some(Signal::Seen));
+
+        let suppressed = parse_event(
+            br#"{"type":"email.suppressed","data":{"from":"a@stable.se","to":["b@example.com"],"suppressed":{"type":"OnAccountSuppressionList"}}}"#,
+        )
+        .unwrap();
+        assert_eq!(suppressed.signal(), Some(Signal::Suppressed));
     }
 
     #[test]

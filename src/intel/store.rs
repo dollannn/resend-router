@@ -184,6 +184,8 @@ struct AddressRow {
     last_delivered_at: Option<OffsetDateTime>,
     last_hard_bounce_at: Option<OffsetDateTime>,
     last_complaint_at: Option<OffsetDateTime>,
+    suppressions: i64,
+    last_suppressed_at: Option<OffsetDateTime>,
     state: String,
 }
 
@@ -199,13 +201,16 @@ impl From<AddressRow> for AddressRecord {
             last_delivered_at: row.last_delivered_at,
             last_hard_bounce_at: row.last_hard_bounce_at,
             last_complaint_at: row.last_complaint_at,
+            suppressions: row.suppressions,
+            last_suppressed_at: row.last_suppressed_at,
             state: AddressState::parse(&row.state),
         }
     }
 }
 
 const ADDRESS_COLUMNS: &str = "delivered, hard_bounces, soft_bounces, complaints, first_seen_at, \
-     last_event_at, last_delivered_at, last_hard_bounce_at, last_complaint_at, state";
+     last_event_at, last_delivered_at, last_hard_bounce_at, last_complaint_at, suppressions, \
+     last_suppressed_at, state";
 
 /// Returns (address row was created, this was the address's first hard bounce).
 async fn update_address(
@@ -253,7 +258,9 @@ async fn update_address(
             last_delivered_at = $8,
             last_hard_bounce_at = $9,
             last_complaint_at = $10,
-            state = $11,
+            suppressions = $11,
+            last_suppressed_at = $12,
+            state = $13,
             updated_at = now()
         WHERE address_hash = $1
         "#,
@@ -268,6 +275,8 @@ async fn update_address(
     .bind(record.last_delivered_at)
     .bind(record.last_hard_bounce_at)
     .bind(record.last_complaint_at)
+    .bind(record.suppressions)
+    .bind(record.last_suppressed_at)
     .bind(record.state.as_str())
     .execute(&mut **transaction)
     .await?;
@@ -390,7 +399,8 @@ async fn update_sender_day(
         Signal::HardBounce => counts[2] = 1,
         Signal::SoftBounce => counts[3] = 1,
         Signal::Complaint => counts[4] = 1,
-        Signal::Seen => return Ok(()),
+        // Suppressed sends are not sends and do not count toward the bounce rate.
+        Signal::Seen | Signal::Suppressed => return Ok(()),
     }
 
     sqlx::query(

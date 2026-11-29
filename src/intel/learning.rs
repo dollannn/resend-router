@@ -98,6 +98,10 @@ pub struct AddressRecord {
     pub last_delivered_at: Option<OffsetDateTime>,
     pub last_hard_bounce_at: Option<OffsetDateTime>,
     pub last_complaint_at: Option<OffsetDateTime>,
+    /// `email.suppressed` events: Resend refused to send because the address is on the
+    /// account's suppression list. Address state only; never a sender or domain counter.
+    pub suppressions: i64,
+    pub last_suppressed_at: Option<OffsetDateTime>,
     pub state: AddressState,
 }
 
@@ -113,15 +117,18 @@ impl AddressRecord {
             last_delivered_at: None,
             last_hard_bounce_at: None,
             last_complaint_at: None,
+            suppressions: 0,
+            last_suppressed_at: None,
             state: AddressState::Ok,
         }
     }
 
     /// Applies one signal. Returns true when this was the address's first hard bounce.
     ///
-    /// States: a complaint is permanent. A hard bounce makes an `ok` address `bounced`. A
-    /// delivery that happened after the last hard bounce makes a `bounced` address `ok` again
-    /// (someone removed it from Resend's suppression list and it worked).
+    /// States: a complaint is permanent. A hard bounce or a suppression makes an `ok` address
+    /// `bounced`. A delivery that happened after the last hard bounce and the last suppression
+    /// makes a `bounced` address `ok` again (someone removed it from Resend's suppression list
+    /// and it worked).
     pub fn apply(&mut self, signal: Signal, at: OffsetDateTime) -> bool {
         self.first_seen_at = self.first_seen_at.min(at);
         self.last_event_at = self.last_event_at.max(at);
@@ -130,8 +137,9 @@ impl AddressRecord {
             Signal::Delivered => {
                 self.delivered += 1;
                 self.last_delivered_at = max_time(self.last_delivered_at, at);
+                let bounced_at = self.last_hard_bounce_at.max(self.last_suppressed_at);
                 if self.state == AddressState::Bounced
-                    && self.last_hard_bounce_at.is_some_and(|bounced| at > bounced)
+                    && bounced_at.is_some_and(|bounced| at > bounced)
                 {
                     self.state = AddressState::Ok;
                 }
@@ -154,6 +162,14 @@ impl AddressRecord {
                 self.complaints += 1;
                 self.last_complaint_at = max_time(self.last_complaint_at, at);
                 self.state = AddressState::Complained;
+                false
+            }
+            Signal::Suppressed => {
+                self.suppressions += 1;
+                self.last_suppressed_at = max_time(self.last_suppressed_at, at);
+                if self.state == AddressState::Ok {
+                    self.state = AddressState::Bounced;
+                }
                 false
             }
             Signal::Sent | Signal::Seen => false,
@@ -213,7 +229,8 @@ impl DomainRecord {
             }
             Signal::SoftBounce => self.soft_bounces += 1,
             Signal::Complaint => self.complaints += 1,
-            Signal::Sent | Signal::Seen => {}
+            // Suppression is address state only: it must not feed the learning rule.
+            Signal::Sent | Signal::Seen | Signal::Suppressed => {}
         }
     }
 
@@ -286,6 +303,40 @@ mod tests {
         address.apply(Signal::Delivered, t(8));
         address.apply(Signal::HardBounce, t(9));
         assert_eq!(address.state, AddressState::Complained);
+    }
+
+    #[test]
+    fn suppression_marks_address_bounced_until_a_later_delivery() {
+        let mut address = AddressRecord::new(t(0));
+
+        assert!(
+            !address.apply(Signal::Suppressed, t(1)),
+            "not a hard bounce"
+        );
+        assert_eq!(address.state, AddressState::Bounced);
+        assert_eq!(address.hard_bounces, 0);
+        assert_eq!(address.suppressions, 1);
+
+        address.apply(Signal::Delivered, t(0));
+        assert_eq!(address.state, AddressState::Bounced, "older delivery");
+        address.apply(Signal::Delivered, t(2));
+        assert_eq!(address.state, AddressState::Ok);
+
+        address.apply(Signal::Complaint, t(3));
+        address.apply(Signal::Suppressed, t(4));
+        assert_eq!(address.state, AddressState::Complained);
+    }
+
+    #[test]
+    fn suppression_does_not_feed_domain_learning() {
+        let mut domain = DomainRecord::new(t(0));
+        for minute in 1..=5 {
+            domain.apply(Signal::Suppressed, t(minute), true, false);
+        }
+
+        assert_eq!(domain.hard_bounces, 0);
+        assert_eq!(domain.hard_bounced_addresses, 0);
+        assert_eq!(domain.learned_state(false), DomainState::Ok);
     }
 
     #[test]
