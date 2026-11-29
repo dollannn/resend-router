@@ -637,3 +637,40 @@ async fn a_missing_domain_is_cached_for_an_hour_only() {
 
     app.cleanup().await;
 }
+
+#[tokio::test]
+async fn request_and_address_size_limits() {
+    let app = app().await;
+
+    // A body over 4 KiB is refused before it is read.
+    let padding = "x".repeat(5 * 1024);
+    let response = app
+        .http
+        .post(format!("{}/v1/check", app.base_url))
+        .bearer_auth(CLIENT_TOKEN)
+        .header("content-type", "application/json")
+        .body(format!(
+            r#"{{"address": "a@customer.example", "purpose": "signup", "padding": "{padding}"}}"#
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status().as_u16(), 413);
+
+    // An address over 320 characters is invalid, with no domain work at all.
+    let long = format!("{}@mailinator.com", "a".repeat(306));
+    assert_eq!(long.len(), 321);
+    let body = app.check(&long, "signup").await;
+    assert_verdict(&body, "refuse", &["address_invalid"]);
+    assert_eq!(body["domain"]["name"], "");
+    assert_eq!(body["domain"]["listed"], false);
+
+    // At the limit the input is still examined (and invalid, being over 254).
+    let at_limit = format!("{}@mailinator.com", "a".repeat(305));
+    let body = app.check(&at_limit, "signup").await;
+    assert_verdict(&body, "refuse", &["address_invalid"]);
+    assert_eq!(body["domain"]["name"], "mailinator.com");
+    assert_eq!(app.dns.lookup_count(), 0);
+
+    app.cleanup().await;
+}

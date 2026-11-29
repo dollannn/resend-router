@@ -14,6 +14,8 @@ use serde::Serialize;
 use std::time::Duration;
 use time::OffsetDateTime;
 
+/// Longer input is `address_invalid` without further work. (Valid addresses are at most 254.)
+pub const MAX_INPUT_ADDRESS_LEN: usize = 320;
 /// Limit for everything after authentication, so the call answers within 3 seconds.
 pub const CHECK_TIME_LIMIT: Duration = Duration::from_millis(2_700);
 /// Successful mail-record lookups are reused for a day...
@@ -61,20 +63,14 @@ pub struct CheckOutcome {
 }
 
 pub async fn check(intel: &Intel, address: &str, purpose: Purpose) -> CheckOutcome {
+    if address.len() > MAX_INPUT_ADDRESS_LEN {
+        return invalid(purpose, String::new(), false);
+    }
+
     let Some(normalized) = parse_address(address) else {
         let name = domain_part_lossy(address);
         let listed = !name.is_empty() && lists().is_disposable(&name);
-        let reasons = vec![Reason::AddressInvalid];
-        return CheckOutcome {
-            response: CheckResponse {
-                verdict: decide(purpose, &reasons),
-                reasons,
-                address: AddressSummary::default(),
-                domain: unknown_domain(name, listed),
-            },
-            dns: "skipped",
-            degraded: None,
-        };
+        return invalid(purpose, name, listed);
     };
 
     let domain = normalized.domain().to_string();
@@ -210,6 +206,20 @@ async fn resolve_dns(
 /// database or DNS fails open (`domain_unknown`), but the in-memory throwaway list still
 /// applies, so a listed domain is refused for `signup` and `user_sent`. Manual entries cannot
 /// be read here, so a listed domain that was allowed by hand is refused too.
+fn invalid(purpose: Purpose, domain: String, listed: bool) -> CheckOutcome {
+    let reasons = vec![Reason::AddressInvalid];
+    CheckOutcome {
+        response: CheckResponse {
+            verdict: decide(purpose, &reasons),
+            reasons,
+            address: AddressSummary::default(),
+            domain: unknown_domain(domain, listed),
+        },
+        dns: "skipped",
+        degraded: None,
+    }
+}
+
 fn cache_ttl(records: &MailRecords) -> time::Duration {
     if records.domain_exists {
         DNS_CACHE_TTL

@@ -5,7 +5,7 @@ use crate::{error::AppError, web::AppState};
 use axum::{
     Json, Router,
     body::Bytes,
-    extract::State,
+    extract::{DefaultBodyLimit, State},
     http::HeaderMap,
     routing::{get, post},
 };
@@ -19,10 +19,14 @@ struct CheckRequest {
     purpose: Purpose,
 }
 
+/// Larger request bodies on `/v1/*` are refused with `413`.
+pub const MAX_REQUEST_BODY_BYTES: usize = 4 * 1024;
+
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/v1/check", post(check_address))
         .route("/v1/health/sending", get(sending_health))
+        .layer(DefaultBodyLimit::max(MAX_REQUEST_BODY_BYTES))
 }
 
 fn authorize<'a>(intel: &'a Intel, headers: &HeaderMap) -> Result<&'a str, AppError> {

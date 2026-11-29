@@ -10,8 +10,10 @@ use std::{future::Future, pin::Pin, time::Duration};
 
 /// Limit for all lookups of one domain together.
 pub const DNS_TIME_LIMIT: Duration = Duration::from_secs(2);
-/// MX hosts tried when checking that the MX hosts resolve.
-const MAX_MX_HOSTS_RESOLVED: usize = 5;
+/// At most this many MX hosts are resolved per domain: the first ones by preference.
+pub const MAX_MX_HOSTS_RESOLVED: usize = 5;
+/// At most this many MX hosts are kept in the cache row.
+pub const MAX_MX_HOSTS_STORED: usize = 10;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MailRecords {
@@ -158,11 +160,12 @@ impl HickoryMailDns {
             Err(error) => return Err(DnsLookupError::Failed(format!("MX: {error}"))),
         };
         mx_records.sort();
+        let null_mx = !mx_records.is_empty() && mx_records.iter().all(|(_, host)| host == ".");
         let mx_hosts = mx_records
             .into_iter()
             .map(|(_, host)| host)
+            .take(MAX_MX_HOSTS_STORED)
             .collect::<Vec<_>>();
-        let null_mx = !mx_hosts.is_empty() && mx_hosts.iter().all(|host| host == ".");
 
         let has_address = match address {
             Ok(lookup) => lookup.iter().next().is_some(),
@@ -193,11 +196,7 @@ impl HickoryMailDns {
         let mut mx_resolves = false;
         let mut host_error = None;
         if !null_mx {
-            for host in mx_hosts
-                .iter()
-                .filter(|host| host.as_str() != ".")
-                .take(MAX_MX_HOSTS_RESOLVED)
-            {
+            for host in hosts_to_resolve(&mx_hosts) {
                 match self.resolver.lookup_ip(format!("{host}.")).await {
                     Ok(lookup) if lookup.iter().next().is_some() => {
                         mx_resolves = true;
@@ -230,6 +229,16 @@ impl MailDns for HickoryMailDns {
     }
 }
 
+/// The MX hosts to resolve, from hosts already sorted by preference: the first
+/// `MAX_MX_HOSTS_RESOLVED` that are not the null MX.
+pub fn hosts_to_resolve(mx_hosts: &[String]) -> impl Iterator<Item = &str> {
+    mx_hosts
+        .iter()
+        .map(String::as_str)
+        .filter(|host| *host != ".")
+        .take(MAX_MX_HOSTS_RESOLVED)
+}
+
 fn name_to_host(name: &str) -> String {
     if name == "." {
         return ".".to_string();
@@ -239,7 +248,7 @@ fn name_to_host(name: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{MailRecords, assess, is_single_ip4_spf};
+    use super::{MAX_MX_HOSTS_RESOLVED, MailRecords, assess, hosts_to_resolve, is_single_ip4_spf};
 
     fn records(mx: &[&str], has_address: bool, spf: Option<&str>) -> MailRecords {
         MailRecords {
@@ -311,6 +320,39 @@ mod tests {
         let mut unresolvable = records(&["mx.example.com"], false, None);
         unresolvable.mx_resolves = false;
         assert!(assess("example.com", &unresolvable).cannot_receive);
+    }
+
+    #[test]
+    fn resolves_at_most_five_mx_hosts_by_preference() {
+        // As the lookup builds it: (preference, host) sorted, then hosts only.
+        let mut records = vec![
+            (50, "mx50.example.com".to_string()),
+            (10, "mx10.example.com".to_string()),
+            (70, "mx70.example.com".to_string()),
+            (20, "mx20.example.com".to_string()),
+            (60, "mx60.example.com".to_string()),
+            (30, "mx30.example.com".to_string()),
+            (40, "mx40.example.com".to_string()),
+        ];
+        records.sort();
+        let hosts = records
+            .into_iter()
+            .map(|(_, host)| host)
+            .collect::<Vec<_>>();
+
+        let resolved = hosts_to_resolve(&hosts).collect::<Vec<_>>();
+        assert_eq!(resolved.len(), MAX_MX_HOSTS_RESOLVED);
+        assert_eq!(
+            resolved,
+            [
+                "mx10.example.com",
+                "mx20.example.com",
+                "mx30.example.com",
+                "mx40.example.com",
+                "mx50.example.com"
+            ]
+        );
+        assert_eq!(hosts_to_resolve(&[".".to_string()]).count(), 0);
     }
 
     #[test]
