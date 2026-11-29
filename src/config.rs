@@ -1,6 +1,11 @@
 use crate::error::{AppError, AppResult};
 use serde::{Deserialize, Serialize};
-use std::{collections::HashSet, env, net::SocketAddr, time::Duration as StdDuration};
+use std::{
+    collections::{HashMap, HashSet},
+    env,
+    net::SocketAddr,
+    time::Duration as StdDuration,
+};
 use time::Duration;
 use url::Url;
 
@@ -15,6 +20,9 @@ pub struct Config {
     pub resend_signature_tolerance_secs: i64,
     pub router_signing_secret: String,
     pub destinations: Vec<DestinationConfig>,
+    /// The secrets of destinations that name their own (`signing_secret_env`); every other
+    /// destination is signed with `router_signing_secret`.
+    pub destination_secrets: DestinationSecrets,
     pub delivery_worker_count: usize,
     pub delivery_claim_limit: i64,
     pub delivery_timeout_secs: u64,
@@ -60,6 +68,7 @@ impl std::fmt::Debug for Config {
             )
             .field("router_signing_secret", &"<redacted>")
             .field("destinations", &self.destinations)
+            .field("destination_secrets", &self.destination_secrets)
             .field("delivery_worker_count", &self.delivery_worker_count)
             .field("delivery_claim_limit", &self.delivery_claim_limit)
             .field("delivery_timeout_secs", &self.delivery_timeout_secs)
@@ -121,7 +130,51 @@ pub struct DestinationConfig {
     pub event_types: Vec<String>,
     #[serde(default)]
     pub catch_all: bool,
+    /// The name of the environment variable that holds this destination's own signing secret.
+    /// Absent: the destination is signed with `ROUTER_SIGNING_SECRET`, as before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signing_secret_env: Option<String>,
 }
+
+/// Signing secrets by destination name. `Debug` shows the names only.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct DestinationSecrets(HashMap<String, String>);
+
+impl DestinationSecrets {
+    pub fn insert(&mut self, destination: &str, secret: String) {
+        self.0.insert(destination.to_string(), secret);
+    }
+
+    pub fn get(&self, destination: &str) -> Option<&str> {
+        self.0.get(destination).map(String::as_str)
+    }
+
+    /// Destinations with a secret of their own, sorted.
+    pub fn destinations(&self) -> Vec<&str> {
+        let mut names = self.0.keys().map(String::as_str).collect::<Vec<_>>();
+        names.sort_unstable();
+        names
+    }
+}
+
+impl std::fmt::Debug for DestinationSecrets {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_map()
+            .entries(
+                self.destinations()
+                    .into_iter()
+                    .map(|name| (name, "<redacted>")),
+            )
+            .finish()
+    }
+}
+
+/// Variables a destination may not use as its signing secret: they hold the router's own
+/// secrets, which a receiver would then need to verify deliveries.
+const RESERVED_SECRET_VARIABLES: [&str; 3] =
+    ["DATABASE_URL", "RESEND_WEBHOOK_SECRET", "INTEL_HASH_KEY"];
+const MIN_SIGNING_SECRET_LEN: usize = 32;
 
 /// Reads variables by name; `Config::from_env` uses the process environment, tests a map.
 pub type Lookup<'a> = &'a dyn Fn(&str) -> Option<String>;
@@ -142,6 +195,7 @@ impl Config {
             parse_env(vars, "RESEND_SIGNATURE_TOLERANCE_SECS", 300_i64)?;
         let router_signing_secret = required_env(vars, "ROUTER_SIGNING_SECRET")?;
         let destinations = parse_destinations(vars)?;
+        let destination_secrets = destination_secrets(vars, &destinations)?;
         let delivery_worker_count = parse_env(vars, "DELIVERY_WORKERS", 2_usize)?;
         let delivery_claim_limit = parse_env(vars, "DELIVERY_CLAIM_LIMIT", 5_i64)?;
         let delivery_timeout_secs = parse_env(vars, "DELIVERY_TIMEOUT_SECS", 20_u64)?;
@@ -162,6 +216,7 @@ impl Config {
             resend_signature_tolerance_secs,
             router_signing_secret,
             destinations,
+            destination_secrets,
             delivery_worker_count,
             delivery_claim_limit,
             delivery_timeout_secs,
@@ -187,6 +242,14 @@ impl Config {
 
     pub fn worker_drain_timeout(&self) -> StdDuration {
         StdDuration::from_secs(self.worker_drain_timeout_secs)
+    }
+
+    /// The secret a delivery to `destination_name` is signed with: the destination's own, or
+    /// the shared `ROUTER_SIGNING_SECRET` (also for a destination no longer configured).
+    pub fn signing_secret_for(&self, destination_name: &str) -> &str {
+        self.destination_secrets
+            .get(destination_name)
+            .unwrap_or(&self.router_signing_secret)
     }
 
     pub fn destination_url(&self, destination_name: &str) -> Option<&str> {
@@ -598,6 +661,56 @@ fn parse_bind_addr(vars: Lookup<'_>) -> AppResult<SocketAddr> {
         .map_err(|error| AppError::config(format!("invalid PORT: {error}")))
 }
 
+fn is_variable_name(name: &str) -> bool {
+    name.chars()
+        .next()
+        .is_some_and(|first| first.is_ascii_alphabetic() || first == '_')
+        && name
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric() || character == '_')
+}
+
+/// Reads the secret of every destination that names one. A wrong name, or a variable that is
+/// missing or shorter than 32 characters, stops startup like a wrong `ROUTER_SIGNING_SECRET`.
+/// Messages name the destination and the variable, never the value or its length.
+fn destination_secrets(
+    vars: Lookup<'_>,
+    destinations: &[DestinationConfig],
+) -> AppResult<DestinationSecrets> {
+    let mut secrets = DestinationSecrets::default();
+    for destination in destinations {
+        let Some(variable) = &destination.signing_secret_env else {
+            continue;
+        };
+        if !is_variable_name(variable) {
+            return Err(AppError::config(format!(
+                "destination `{}`: signing_secret_env must be the name of an environment variable (ASCII letters, digits and underscores)",
+                destination.name
+            )));
+        }
+        if RESERVED_SECRET_VARIABLES.contains(&variable.as_str()) {
+            return Err(AppError::config(format!(
+                "destination `{}`: signing_secret_env may not name {variable}, which holds one of the router's own secrets",
+                destination.name
+            )));
+        }
+        let Some(secret) = optional_env(vars, variable) else {
+            return Err(AppError::config(format!(
+                "destination `{}`: its signing secret variable {variable} is not set",
+                destination.name
+            )));
+        };
+        if secret.len() < MIN_SIGNING_SECRET_LEN {
+            return Err(AppError::config(format!(
+                "destination `{}`: its signing secret {variable} should be at least {MIN_SIGNING_SECRET_LEN} characters",
+                destination.name
+            )));
+        }
+        secrets.insert(&destination.name, secret);
+    }
+    Ok(secrets)
+}
+
 fn parse_destinations(vars: Lookup<'_>) -> AppResult<Vec<DestinationConfig>> {
     let raw = optional_env(vars, "DESTINATIONS_JSON")
         .or_else(|| optional_env(vars, "ROUTES_JSON"))
@@ -651,6 +764,7 @@ mod tests {
             to_domains: vec![],
             event_types: vec![],
             catch_all: false,
+            signing_secret_env: None,
         };
 
         assert!(destination.validate().is_err());

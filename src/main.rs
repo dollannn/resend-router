@@ -34,6 +34,12 @@ async fn main() -> AppResult<()> {
             "invalid optional setting ignored; the feature it controls is off or at its default"
         );
     }
+    // Names only: never a secret or its length.
+    tracing::info!(
+        destinations = config.destinations.len(),
+        own_signing_secret = ?config.destination_secrets.destinations(),
+        "destinations configured; the others are signed with ROUTER_SIGNING_SECRET"
+    );
     let config = Arc::new(config);
     let pool = PgPoolOptions::new()
         .max_connections(config.database_max_connections)

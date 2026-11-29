@@ -58,9 +58,12 @@ Destination fields:
   "from_domains": ["example.com"],
   "to_domains": [],
   "event_types": [],
-  "catch_all": false
+  "catch_all": false,
+  "signing_secret_env": "MAIN_APP_SIGNING_SECRET"
 }
 ```
+
+`signing_secret_env` is optional: the name of the environment variable that holds this destination's own signing secret (see [Outbound delivery verification](#outbound-delivery-verification)). Without it the destination is signed with `ROUTER_SIGNING_SECRET`, exactly as before.
 
 Matching semantics are additive: if `from_domains`, `to_domains`, and `event_types` are all present, all configured constraints must match. Domain matching is exact after lowercasing and trimming a leading `@`; wildcards are not expanded. Use `catch_all: true` for an intentional catch-all destination.
 
@@ -104,10 +107,22 @@ x-resend-router-signature
 The signature is:
 
 ```text
-base64(hmac_sha256(ROUTER_SIGNING_SECRET, "{timestamp}.{delivery_id}.{event_id}.{destination}.{attempt}.{raw_body}"))
+base64(hmac_sha256(secret, "{timestamp}.{delivery_id}.{event_id}.{destination}.{attempt}.{raw_body}"))
 ```
 
-The header value is prefixed with `v1,`.
+The header value is prefixed with `v1,`. `secret` is the destination's own secret when it names one (`signing_secret_env`), otherwise `ROUTER_SIGNING_SECRET`. The input, the headers and the body are the same either way.
+
+**A receiver must compare the signed destination name with its own.** `{destination}` is part of the signed input and arrives in `x-resend-router-destination`; a receiver that does not check that it equals its own name accepts a delivery meant for another destination signed with the same secret. With the shared `ROUTER_SIGNING_SECRET`, every product that holds it can forge a delivery for every other product's receiver unless the receivers compare that name. A destination with a secret of its own removes the shared secret from that product.
+
+### Giving a destination its own secret
+
+1. Generate a random secret of at least 32 characters for the destination.
+2. Give it to the product's receiver first, accepting both the shared and the new secret for the changeover (and checking the destination name, above).
+3. Add a variable to the router's service, for example `COMPACT_SIGNING_SECRET`, holding the secret.
+4. Add `"signing_secret_env": "COMPACT_SIGNING_SECRET"` to that destination in `DESTINATIONS_JSON`, and deploy. From then on every attempt, retries of older deliveries included, is signed with the new secret. The startup log line `destinations configured` lists the destinations with a secret of their own (names only).
+5. Remove the shared secret from the product.
+
+The variable is read at startup. If it is not set, is blank, is shorter than 32 characters, is not a valid variable name, or names one of the router's own secrets (`DATABASE_URL`, `RESEND_WEBHOOK_SECRET`, `INTEL_HASH_KEY`), the router does not start: it exits with a configuration error naming the destination and the variable (never the value or its length), as it does for a short `ROUTER_SIGNING_SECRET`. Railway keeps the previous deployment serving only if the service has a healthcheck path (`/readyz`): with one, a deployment that never answers it is marked failed and traffic stays on the old one; without one, the old deployment is removed when the new one starts, and the new one crashes and restarts (up to 10 times by default) while no deliveries are made. Webhooks Resend sends meanwhile are retried by Resend. Set a healthcheck before relying on this. Rolling back to a build without this feature ignores `signing_secret_env` and signs that destination with the shared secret again, which its receiver then rejects.
 
 ## Email intelligence
 

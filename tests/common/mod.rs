@@ -12,7 +12,7 @@ use axum::{
 use base64::{Engine as _, engine::general_purpose};
 use hmac::{Hmac, Mac};
 use resend_router::{
-    config::{Config, DestinationConfig, IntelClientConfig, IntelConfig},
+    config::{Config, DestinationConfig, DestinationSecrets, IntelClientConfig, IntelConfig},
     db::Db,
     intel::{
         Intel,
@@ -240,6 +240,7 @@ pub fn destination(name: &str, url: &str, from_domain: &str) -> DestinationConfi
         to_domains: vec![],
         event_types: vec![],
         catch_all: false,
+        signing_secret_env: None,
     }
 }
 
@@ -252,6 +253,7 @@ pub fn test_config(destinations: Vec<DestinationConfig>, intel: bool) -> Config 
         resend_signature_tolerance_secs: 300,
         router_signing_secret: ROUTER_SECRET.to_string(),
         destinations,
+        destination_secrets: Default::default(),
         delivery_worker_count: 1,
         delivery_claim_limit: 5,
         delivery_timeout_secs: 5,
@@ -295,6 +297,7 @@ pub struct AppOptions {
     /// Replaces the intelligence pool, e.g. with one that cannot connect.
     pub intel_pool: Option<PgPool>,
     pub intel_config: Option<IntelConfig>,
+    pub destination_secrets: DestinationSecrets,
 }
 
 impl Default for AppOptions {
@@ -308,6 +311,7 @@ impl Default for AppOptions {
             intel: true,
             intel_pool: None,
             intel_config: None,
+            destination_secrets: DestinationSecrets::default(),
         }
     }
 }
@@ -318,6 +322,7 @@ pub async fn spawn_app(options: AppOptions) -> TestApp {
         db = db.with_intel_schema().await;
     }
     let mut config = test_config(options.destinations, options.intel);
+    config.destination_secrets = options.destination_secrets;
     if let (Some(custom), true) = (options.intel_config, options.intel) {
         config.intel = Some(custom);
     }

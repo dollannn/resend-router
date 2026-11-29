@@ -113,6 +113,7 @@ mod tests {
             to_domains: vec![],
             event_types: vec![],
             catch_all: false,
+            signing_secret_env: None,
         }]);
         let event = ResendEventForRouting {
             event_id: Some("email_123".to_string()),
@@ -136,6 +137,7 @@ mod tests {
             to_domains: vec![],
             event_types: vec!["email.bounced".to_string()],
             catch_all: false,
+            signing_secret_env: None,
         }]);
         let event = ResendEventForRouting {
             event_id: Some("email_123".to_string()),

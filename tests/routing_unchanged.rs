@@ -69,7 +69,19 @@ async fn forward_once(intel: bool) -> Forwarded {
     let _ = shutdown_tx.send(true);
     let _ = tokio::time::timeout(Duration::from_secs(5), worker).await;
 
-    let request = &captured[0];
+    let stored_event_ids =
+        sqlx::query_scalar::<_, Uuid>("SELECT id FROM webhook_events ORDER BY received_at")
+            .fetch_all(&app.db.pool)
+            .await
+            .unwrap();
+    let forwarded = read_forwarded(&captured[0], stored_event_ids);
+
+    capture.stop();
+    app.cleanup().await;
+    forwarded
+}
+
+fn read_forwarded(request: &common::CapturedRequest, stored_event_ids: Vec<Uuid>) -> Forwarded {
     let header = |name: &str| {
         request
             .headers
@@ -87,13 +99,7 @@ async fn forward_once(intel: bool) -> Forwarded {
     header_names.sort();
     header_names.retain(|name| name != "x-resend-router-timestamp");
 
-    let stored_event_ids =
-        sqlx::query_scalar::<_, Uuid>("SELECT id FROM webhook_events ORDER BY received_at")
-            .fetch_all(&app.db.pool)
-            .await
-            .unwrap();
-
-    let forwarded = Forwarded {
+    Forwarded {
         body: request.body.to_vec(),
         header_names,
         content_type: header("content-type"),
@@ -105,16 +111,17 @@ async fn forward_once(intel: bool) -> Forwarded {
         timestamp: header("x-resend-router-timestamp"),
         signature: header("x-resend-router-signature"),
         stored_event_ids,
-    };
-
-    capture.stop();
-    app.cleanup().await;
-    forwarded
+    }
 }
 
 /// The documented signature, computed here independently of `signing::sign_delivery`:
 /// base64(hmac_sha256(ROUTER_SIGNING_SECRET, "{timestamp}.{delivery_id}.{event_id}.{destination}.{attempt}.{raw_body}"))
 fn expected_signature(forwarded: &Forwarded) -> String {
+    expected_signature_with(ROUTER_SECRET, forwarded)
+}
+
+/// The same with a destination's own secret.
+fn expected_signature_with(secret: &str, forwarded: &Forwarded) -> String {
     let mut signed = format!(
         "{}.{}.{}.{}.{}.",
         forwarded.timestamp,
@@ -126,7 +133,7 @@ fn expected_signature(forwarded: &Forwarded) -> String {
     .into_bytes();
     signed.extend_from_slice(RAW_BODY);
 
-    let mut mac = Hmac::<Sha256>::new_from_slice(ROUTER_SECRET.as_bytes()).unwrap();
+    let mut mac = Hmac::<Sha256>::new_from_slice(secret.as_bytes()).unwrap();
     mac.update(&signed);
     format!(
         "v1,{}",
@@ -159,6 +166,88 @@ async fn forwarded_bytes_and_signature_input_are_unchanged() {
 
     assert_eq!(without_intel.body, with_intel.body);
     assert_eq!(without_intel.header_names, with_intel.header_names);
+}
+
+/// Round 5, item 3: a destination that names its own secret is signed with it; one that does
+/// not (as playpark) is forwarded exactly as before, byte for byte, even next to it.
+#[tokio::test]
+async fn a_destination_with_its_own_secret_is_signed_with_it_and_the_others_are_unchanged() {
+    const OWN_SECRET: &str = "made-up-own-app-signing-secret-abcdefghij";
+    let capture = spawn_capture().await;
+    let destinations = format!(
+        r#"[
+            {{"name": "main-app", "url": "{url}", "from_domains": ["routed.example"]}},
+            {{"name": "own-app", "url": "{url}", "from_domains": ["routed.example"],
+              "signing_secret_env": "OWN_APP_SIGNING_SECRET"}}
+        ]"#,
+        url = capture.url
+    );
+    let vars = std::collections::HashMap::from([
+        (
+            "DATABASE_URL",
+            "postgres://made-up:made-up@127.0.0.1:1/none".to_string(),
+        ),
+        ("RESEND_WEBHOOK_SECRET", common::resend_secret()),
+        ("ROUTER_SIGNING_SECRET", ROUTER_SECRET.to_string()),
+        ("DESTINATIONS_JSON", destinations),
+        ("OWN_APP_SIGNING_SECRET", OWN_SECRET.to_string()),
+    ]);
+    let (config, _) =
+        resend_router::config::Config::from_lookup(&|key| vars.get(key).cloned()).unwrap();
+    let app = spawn_app(AppOptions {
+        destinations: config.destinations.clone(),
+        destination_secrets: config.destination_secrets.clone(),
+        ..AppOptions::default()
+    })
+    .await;
+
+    assert_eq!(
+        app.post_webhook("msg_own_secret", RAW_BODY).await.as_u16(),
+        202
+    );
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let worker = tokio::spawn(delivery::run_worker(
+        Db::new(app.db.pool.clone()),
+        Arc::clone(&app.config),
+        reqwest::Client::new(),
+        0,
+        shutdown_rx,
+    ));
+    let captured = capture.wait_for(2).await;
+    let _ = shutdown_tx.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(5), worker).await;
+    let stored_event_ids =
+        sqlx::query_scalar::<_, Uuid>("SELECT id FROM webhook_events ORDER BY received_at")
+            .fetch_all(&app.db.pool)
+            .await
+            .unwrap();
+
+    let mut by_destination = captured
+        .iter()
+        .map(|request| read_forwarded(request, stored_event_ids.clone()))
+        .map(|forwarded| (forwarded.destination.clone(), forwarded))
+        .collect::<std::collections::HashMap<_, _>>();
+    let main = by_destination
+        .remove("main-app")
+        .expect("main-app delivery");
+    let own = by_destination.remove("own-app").expect("own-app delivery");
+
+    for forwarded in [&main, &own] {
+        assert_eq!(forwarded.body, RAW_BODY);
+        assert_eq!(forwarded.header_names, FORWARDED_HEADERS);
+        assert_eq!(forwarded.content_type, "application/json");
+        assert_eq!(forwarded.user_agent, "resend-router/0.1.0");
+        assert_eq!(forwarded.attempt, "1");
+        assert_eq!(forwarded.event_id, stored_event_ids[0].to_string());
+    }
+    // Shared secret, documented input: unchanged.
+    assert_eq!(main.signature, expected_signature(&main));
+    // Its own secret, same input; the shared secret does not verify it.
+    assert_eq!(own.signature, expected_signature_with(OWN_SECRET, &own));
+    assert_ne!(own.signature, expected_signature(&own));
+
+    capture.stop();
+    app.cleanup().await;
 }
 
 #[tokio::test]

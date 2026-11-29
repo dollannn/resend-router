@@ -234,7 +234,7 @@ async fn deliver(
     let timestamp = OffsetDateTime::now_utc().unix_timestamp().to_string();
     let delivery_id = job.id.to_string();
     let signature = sign_delivery(
-        &config.router_signing_secret,
+        config.signing_secret_for(&job.destination_name),
         &timestamp,
         &delivery_id,
         &job.event_id.to_string(),
@@ -437,6 +437,7 @@ mod tests {
             to_domains: vec![],
             event_types: vec![],
             catch_all: false,
+            signing_secret_env: None,
         }]);
         let job = claimed_job("main-app", "https://app.example.com/webhooks/resend");
 
@@ -455,6 +456,7 @@ mod tests {
             to_domains: vec![],
             event_types: vec![],
             catch_all: false,
+            signing_secret_env: None,
         }]);
         let job = claimed_job("main-app", "https://app.example.com/webhooks/resend");
 
@@ -473,6 +475,7 @@ mod tests {
             resend_signature_tolerance_secs: 300,
             router_signing_secret: "a".repeat(32),
             destinations,
+            destination_secrets: Default::default(),
             delivery_worker_count: 1,
             delivery_claim_limit: 1,
             delivery_timeout_secs: 20,
