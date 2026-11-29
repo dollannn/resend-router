@@ -69,9 +69,14 @@ pub async fn run(
                 Err(error) => tracing::error!(%error, "sending health check failed"),
             }
 
-            // Learned states end when their bounces leave the window.
-            if let Err(error) =
-                store::refresh_learned_domains(&intel.pool, OffsetDateTime::now_utc()).await
+            // Learned states end when their bounces leave the window, or when a blocked
+            // domain's shape changes.
+            if let Err(error) = store::refresh_learned_domains(
+                &intel.pool,
+                intel.dns.as_ref(),
+                OffsetDateTime::now_utc(),
+            )
+            .await
             {
                 tracing::error!(%error, "refreshing learned domain states failed");
             }

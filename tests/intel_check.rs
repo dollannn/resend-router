@@ -299,6 +299,7 @@ async fn learned_states_end_when_the_bounces_leave_the_30_day_window() {
     let intel = app.intel.clone().unwrap();
     resend_router::intel::store::refresh_learned_domains(
         &intel.pool,
+        intel.dns.as_ref(),
         time::OffsetDateTime::now_utc(),
     )
     .await
@@ -310,6 +311,7 @@ async fn learned_states_end_when_the_bounces_leave_the_30_day_window() {
     age("c", 40).await;
     resend_router::intel::store::refresh_learned_domains(
         &intel.pool,
+        intel.dns.as_ref(),
         time::OffsetDateTime::now_utc(),
     )
     .await
@@ -487,10 +489,10 @@ async fn reason_domain_unknown_never_refuses() {
     let body = app.check("x@hanging.example", "signup").await;
     let elapsed = started.elapsed();
     assert_verdict(&body, "allow", &["domain_unknown"]);
-    assert!(elapsed < Duration::from_secs(3), "took {elapsed:?}");
+    assert!(elapsed < Duration::from_millis(1_200), "took {elapsed:?}");
     assert!(
-        elapsed >= Duration::from_secs(2),
-        "DNS limit is 2 s: {elapsed:?}"
+        elapsed >= Duration::from_millis(900),
+        "a check waits 0.9 s for DNS: {elapsed:?}"
     );
 
     // Failures are not cached: the next check looks again.

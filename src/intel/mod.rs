@@ -13,6 +13,7 @@ pub mod health;
 pub mod http;
 pub mod learning;
 pub mod lists;
+pub mod lookup;
 pub mod prune;
 pub mod recorder;
 pub mod schema;
@@ -36,6 +37,8 @@ pub struct Intel {
     pub hasher: AddressHasher,
     pub clients: ClientRegistry,
     pub dns: Arc<dyn MailDns>,
+    /// Lookups started by checks, some of which outlive their check.
+    pub lookups: lookup::Lookups,
     pub alert_webhook_url: Option<String>,
 }
 
@@ -49,6 +52,7 @@ impl Intel {
                 config.check_rate_limit_per_minute,
             ),
             dns,
+            lookups: lookup::Lookups::default(),
             alert_webhook_url: config.alert_webhook_url.clone(),
         }
     }

@@ -132,6 +132,10 @@ pub enum StubAnswer {
     Records(MailRecords),
     Fail,
     Hang,
+    /// The records, after this long.
+    Slow(Duration, MailRecords),
+    /// Panics when called: for verdicts that must not look up.
+    Panic,
 }
 
 /// DNS stub: answers per domain, healthy records otherwise; counts lookups.
@@ -170,9 +174,17 @@ impl MailDns for StubDns {
             .get(domain)
             .cloned()
             .unwrap_or_else(|| StubAnswer::Records(healthy_records(domain)));
+        if matches!(answer, StubAnswer::Panic) {
+            panic!("the resolver was called for {domain}");
+        }
         Box::pin(async move {
             match answer {
                 StubAnswer::Records(records) => Ok(records),
+                StubAnswer::Slow(delay, records) => {
+                    tokio::time::sleep(delay).await;
+                    Ok(records)
+                }
+                StubAnswer::Panic => unreachable!(),
                 StubAnswer::Fail => Err(DnsLookupError::Failed("stub failure".to_string())),
                 StubAnswer::Hang => {
                     tokio::time::sleep(Duration::from_secs(60)).await;

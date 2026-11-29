@@ -245,6 +245,8 @@ pub struct LearningInput {
     pub provider: bool,
     /// Whether the domain's mail records show the throwaway shape; `None` when unknown.
     pub throwaway: Option<bool>,
+    /// The state last settled (stored).
+    pub stored: DomainState,
 }
 
 /// The learning rule's answer.
@@ -253,12 +255,17 @@ pub struct Learned {
     /// The state the verdict uses.
     pub state: DomainState,
     /// The state to store, or `None` when it depends on an unknown mail-record shape (then
-    /// the verdict uses `suspect` and the stored state is left alone).
+    /// the stored state is left alone, and the verdict uses it if it is `blocked`, else
+    /// `suspect`).
     pub settled: Option<DomainState>,
 }
 
 /// The learning rule. A delivery ever, or being a large provider, keeps a domain `ok`. Hard
 /// bounces alone make it at most `suspect`; `blocked` also needs the throwaway shape.
+///
+/// When the shape is unknown now (no fresh cached lookup; a check that refuses for other
+/// reasons does not look up), a domain that was blocked with a known shape stays blocked: the
+/// shape was seen, and nothing since says it changed. Only a known shape moves it.
 pub fn learn(input: LearningInput) -> Learned {
     let settled = |state| Learned {
         state,
@@ -272,7 +279,11 @@ pub fn learn(input: LearningInput) -> Learned {
             Some(true) => settled(DomainState::Blocked),
             Some(false) => settled(DomainState::Suspect),
             None => Learned {
-                state: DomainState::Suspect,
+                state: if input.stored == DomainState::Blocked {
+                    DomainState::Blocked
+                } else {
+                    DomainState::Suspect
+                },
                 settled: None,
             },
         }
@@ -421,6 +432,7 @@ mod tests {
             delivered_ever,
             provider,
             throwaway,
+            stored: DomainState::Ok,
         };
         let settled = |state| Learned {
             state,
@@ -457,6 +469,36 @@ mod tests {
                 settled: None
             }
         );
+        // Unknown shape, but blocked before with a known shape: stays blocked, nothing stored.
+        for stored in [DomainState::Ok, DomainState::Suspect, DomainState::Blocked] {
+            let expected = if stored == DomainState::Blocked {
+                DomainState::Blocked
+            } else {
+                DomainState::Suspect
+            };
+            assert_eq!(
+                learn(LearningInput {
+                    stored,
+                    ..input(3, false, false, None)
+                }),
+                Learned {
+                    state: expected,
+                    settled: None
+                },
+                "{stored:?}"
+            );
+        }
+        // A known shape moves a blocked domain; so does a delivery or the window.
+        let blocked = |recent, delivered_ever, throwaway| LearningInput {
+            stored: DomainState::Blocked,
+            ..input(recent, delivered_ever, false, throwaway)
+        };
+        assert_eq!(
+            learn(blocked(3, false, Some(false))),
+            settled(DomainState::Suspect)
+        );
+        assert_eq!(learn(blocked(3, true, None)), settled(DomainState::Ok));
+        assert_eq!(learn(blocked(1, false, None)), settled(DomainState::Ok));
         // One delivery ever, or a provider: ok.
         assert_eq!(
             learn(input(5, true, false, Some(true))),

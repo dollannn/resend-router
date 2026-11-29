@@ -139,7 +139,7 @@ On first start with intelligence on, facts are backfilled once from the existing
 - `src/intel/data/mailbox_providers.txt` lists large mailbox providers (Gmail, Outlook/Hotmail/Live, iCloud, Yahoo/AOL, Proton, GMX/Web.de, Telia, Tele2/Comhem, Bahnhof, Spray, Glocalnet and others). Learning never makes them `suspect` or `blocked`.
 - **Learning rule** (`src/intel/learning.rs`). Learning alone never refuses:
   - a recipient domain with hard bounces to **2** or more distinct addresses within the last **30 days**, and no delivery ever, is `suspect` (verdict `risky`);
-  - it is `blocked` only with **3** or more such addresses, no delivery ever, **and** mail records that show the throwaway shape (below). If the shape is unknown it stays `suspect`;
+  - it is `blocked` only with **3** or more such addresses, no delivery ever, **and** mail records that show the throwaway shape (below). If the shape is unknown it is `suspect`, unless it was already `blocked` with a known shape: it stays `blocked` until a known shape says otherwise. (A check that refuses for another reason does not look the shape up, so the maintenance task looks up a blocked domain whose cached lookup is no longer fresh, at most 25 a run.)
   - one delivery to any address of the domain, or being on the provider list, keeps it `ok`;
   - only each address's last hard bounce within the window counts, so a learned state ends at the latest 30 days after the last one counted. The maintenance task re-applies the rule to learned domains every 5 minutes.
   - Every change of a domain's learned state is logged at `warn` with the domain and the counts; `GET /v1/health/sending` lists the domains currently `suspect` or `blocked`.
@@ -174,7 +174,9 @@ Domains are lowercase, without `@` or a trailing dot. A manual entry applies to 
 
 ### Mail records
 
-For `signup` and `user_sent`, `/v1/check` looks up a domain's mail records when it has no fresh cached result (2-second limit, cached in `intel_domain_dns`): MX records, whether the MX is null, whether the MX hosts resolve (the first 5 by preference are tried), whether the domain itself has an A or AAAA record, and its SPF record. `system` never looks up (nothing DNS shows can change its verdict) but uses a fresh cached result.
+For `signup` and `user_sent`, `/v1/check` looks up a domain's mail records when it has no fresh cached result and the answer could still change the verdict (cached in `intel_domain_dns`): MX records, whether the MX is null, whether the MX hosts resolve (the first 5 by preference are tried), whether the domain itself has an A or AAAA record, and its SPF record. `system` never looks up (nothing DNS shows can change its verdict) but uses a fresh cached result. Nor does a verdict that is already `refuse` without DNS (DNS only adds reasons): a listed throwaway domain, a domain blocked by hand or learned as blocked, an address that hard bounced or complained, an invalid address. These are answered at once, without starting a lookup.
+
+A check waits at most **0.9 seconds** for DNS. Each query of the first round (MX, A, AAAA, TXT, at the same time) has 500 ms, with one resolver retry after 250 ms, and each MX host's address queries 350 ms, so a domain whose resolver answers normally is judged within the check. A lookup still running after 0.9 s is not abandoned: the check answers with what it knows (`domain_unknown`), and the lookup goes on in the background within its own limits (2 seconds for the whole lookup, at most 5 MX hosts; 10 seconds for any resolver) and caches its result, so the person who tries again, or the next signup from the domain, gets the full verdict. At most 32 lookups run at once; a check that finds none free answers `domain_unknown` without one.
 
 Every fact is three-valued: yes, no, or unknown. A fact is "no" only on an authoritative negative answer (NXDOMAIN, or NOERROR without records of that type); A and AAAA are queried separately, and "no address record" needs both to say no. Any other error or a timeout makes the fact unknown. More than five MX hosts of which the first five do not resolve is unknown, not "does not resolve". **An unknown fact never contributes to a refusal or to the throwaway shape**; it gives `domain_unknown`.
 
@@ -213,7 +215,11 @@ Verdicts by purpose:
 | `signup` (a stranger asks us to mail an address), `user_sent` (a customer typed the address) | `address_invalid`, `address_hard_bounced`, `address_complained`, `domain_disposable`, `domain_blocked`, `domain_no_mail` | `domain_suspect`, `domain_throwaway_pattern` |
 | `system` (mail we owe an existing account) | `address_hard_bounced`, `address_complained` | never |
 
-Anything else is `allow`; the reasons are listed either way. The call answers within 3 seconds. If the database is unavailable or the check runs out of time, everything that needs the database or DNS fails open with `domain_unknown`, but the bundled throwaway list still applies: a listed domain gets `domain_disposable` and is refused for `signup` and `user_sent`. Each check is logged with the client's name, purpose, verdict, reasons and domain, never the address.
+Anything else is `allow`; the reasons are listed either way.
+
+**Time: the call answers within 1.2 seconds.** That is part of the contract. Callers should allow it **1.5 seconds** in total and fail open after that (send the mail); the router never needs longer than 1.2 s, so a caller's give-up is for network trouble, not for a slow verdict. Inside the 1.2 s: 1.1 s for everything after authentication, of which at most 0.9 s waiting for DNS (above).
+
+If the database is unavailable or the check runs out of time, everything that needs the database or DNS fails open with `domain_unknown`, but the bundled throwaway list still applies: a listed domain gets `domain_disposable` and is refused for `signup` and `user_sent`. Each check is logged with the client's name, purpose, verdict, reasons and domain, never the address.
 
 ### Sending health
 

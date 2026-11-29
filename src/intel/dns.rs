@@ -20,10 +20,22 @@ use std::{
 };
 use tokio::time::Instant;
 
-/// Limit for all lookups of one domain together.
-pub const DNS_TIME_LIMIT: Duration = Duration::from_secs(2);
-/// Limit for each single query.
-const QUERY_TIME_LIMIT: Duration = Duration::from_millis(900);
+/// How long a check waits for a lookup. A lookup still running then goes on in the background
+/// (see `intel::lookup`) and its result is cached for the next check.
+pub const DNS_TIME_LIMIT: Duration = Duration::from_millis(900);
+/// Limit for a whole lookup of one domain, MX hosts included, wherever it runs.
+pub const LOOKUP_TIME_LIMIT: Duration = Duration::from_secs(2);
+/// Limit for each query of the first round (MX, A, AAAA and TXT, at the same time).
+pub const QUERY_TIME_LIMIT: Duration = Duration::from_millis(500);
+/// Limit for the address queries of one MX host. The first round plus the first host fit in
+/// `DNS_TIME_LIMIT`, so a domain whose resolver answers normally is judged in the check.
+pub const HOST_QUERY_TIME_LIMIT: Duration = Duration::from_millis(350);
+/// The resolver's own timeout per attempt, and how many times it retries: a lost packet is
+/// retried inside `QUERY_TIME_LIMIT`.
+pub const RESOLVER_ATTEMPT_TIMEOUT: Duration = Duration::from_millis(250);
+pub const RESOLVER_RETRIES: usize = 1;
+/// Kept free at the end of `LOOKUP_TIME_LIMIT`; MX hosts not tried by then stay unknown.
+const LOOKUP_MARGIN: Duration = Duration::from_millis(150);
 /// At most this many MX hosts are resolved per domain: the first ones by preference.
 pub const MAX_MX_HOSTS_RESOLVED: usize = 5;
 /// At most this many MX names are kept per domain.
@@ -391,8 +403,8 @@ impl HickoryMailDns {
             }
         };
         let options = builder.options_mut();
-        options.timeout = Duration::from_millis(900);
-        options.attempts = 2;
+        options.timeout = RESOLVER_ATTEMPT_TIMEOUT;
+        options.attempts = RESOLVER_RETRIES;
         options.use_hosts_file = ResolveHosts::Never;
 
         Ok(Self {
@@ -438,14 +450,14 @@ impl HickoryMailDns {
         let mut mx_host_addresses = Vec::new();
         if let Some(hosts) = sorted_mx_hosts(&mx) {
             for host in hosts_to_resolve(&hosts) {
-                // Keep a margin inside DNS_TIME_LIMIT; hosts not tried leave the fact unknown.
-                let remaining = DNS_TIME_LIMIT
+                // Hosts not tried within LOOKUP_TIME_LIMIT leave the fact unknown.
+                let remaining = LOOKUP_TIME_LIMIT
                     .saturating_sub(started.elapsed())
-                    .saturating_sub(Duration::from_millis(150));
+                    .saturating_sub(LOOKUP_MARGIN);
                 if remaining.is_zero() {
                     break;
                 }
-                let limit = remaining.min(QUERY_TIME_LIMIT);
+                let limit = remaining.min(HOST_QUERY_TIME_LIMIT);
                 let host_fqdn = format!("{host}.");
                 let (host_a, host_aaaa) = tokio::join!(
                     query(
@@ -514,11 +526,31 @@ fn name_to_host(name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        Answer, Answers, MAX_MX_HOSTS_RESOLVED, MAX_SPF_STORED, MailAssessment, MailRecords,
-        address_fact, assess, hosts_to_resolve, is_single_ip4_spf, mx_resolution,
-        records_from_answers, sorted_mx_hosts,
+        Answer, Answers, DNS_TIME_LIMIT, HOST_QUERY_TIME_LIMIT, LOOKUP_TIME_LIMIT,
+        MAX_MX_HOSTS_RESOLVED, MAX_SPF_STORED, MailAssessment, MailRecords, QUERY_TIME_LIMIT,
+        RESOLVER_ATTEMPT_TIMEOUT, RESOLVER_RETRIES, address_fact, assess, hosts_to_resolve,
+        is_single_ip4_spf, mx_resolution, records_from_answers, sorted_mx_hosts,
     };
-    use std::net::{Ipv4Addr, Ipv6Addr};
+    use std::{
+        net::{Ipv4Addr, Ipv6Addr},
+        time::Duration,
+    };
+
+    #[test]
+    fn a_normal_lookup_fits_in_what_the_check_waits() {
+        // The first round, then the first MX host, with room to spare.
+        assert!(
+            QUERY_TIME_LIMIT + HOST_QUERY_TIME_LIMIT + Duration::from_millis(50) <= DNS_TIME_LIMIT,
+            "first round {QUERY_TIME_LIMIT:?} + first host {HOST_QUERY_TIME_LIMIT:?} must fit in {DNS_TIME_LIMIT:?}"
+        );
+        // One retry of a lost packet fits in a query's limit.
+        assert!(
+            RESOLVER_ATTEMPT_TIMEOUT * (1 + RESOLVER_RETRIES as u32) <= QUERY_TIME_LIMIT,
+            "resolver attempts must fit in {QUERY_TIME_LIMIT:?}"
+        );
+        assert!(DNS_TIME_LIMIT <= Duration::from_millis(900));
+        assert!(LOOKUP_TIME_LIMIT >= DNS_TIME_LIMIT);
+    }
 
     const V4: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 1);
     const V6: Ipv6Addr = Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1);

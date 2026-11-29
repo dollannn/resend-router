@@ -4,13 +4,14 @@
 
 use super::{
     address::{AddressHasher, parse_recipient},
-    dns::{MAX_MX_HOSTS_STORED, MAX_SPF_STORED, MailRecords, assess, cache_ttl},
+    dns::{MAX_MX_HOSTS_STORED, MAX_SPF_STORED, MailDns, MailRecords, assess, cache_ttl},
     event::{IntelEvent, Signal, warn_unknown_bounce_type},
     learning::{
-        AddressRecord, AddressState, DomainRecord, DomainState, LEARNING_WINDOW_DAYS,
+        AddressRecord, AddressState, DomainRecord, DomainState, LEARNING_WINDOW_DAYS, Learned,
         LearningInput, ManualAction, learn,
     },
     lists::lists,
+    lookup::{BACKGROUND_LOOKUP_LIMIT, lookup_and_cache},
 };
 use crate::error::AppResult;
 use sqlx::{FromRow, PgConnection, PgPool, Postgres, Transaction};
@@ -340,19 +341,57 @@ async fn update_domain(
     Ok((delivered, DomainState::parse(&learned_state)))
 }
 
-/// Distinct addresses of `domain` whose last hard bounce is within the learning window.
-async fn recent_hard_bounced_addresses(
+/// What the learning rule reads about a domain, apart from its mail-record shape.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LearningFacts {
+    pub delivered: i64,
+    /// The state last settled.
+    pub stored: DomainState,
+    /// Distinct addresses of the domain whose last hard bounce is within the learning window.
+    pub recent_hard_bounced_addresses: i64,
+}
+
+impl LearningFacts {
+    pub fn learn(&self, domain: &str, throwaway: Option<bool>) -> Learned {
+        learn(LearningInput {
+            recent_hard_bounced_addresses: self.recent_hard_bounced_addresses,
+            delivered_ever: self.delivered > 0,
+            provider: lists().is_provider(domain),
+            throwaway,
+            stored: self.stored,
+        })
+    }
+}
+
+/// The learning rule's inputs for `domain`, in one query; `None` for a domain never seen.
+pub async fn load_learning_facts(
     connection: &mut PgConnection,
     domain: &str,
     now: OffsetDateTime,
-) -> AppResult<i64> {
-    Ok(sqlx::query_scalar::<_, i64>(
-        "SELECT count(*) FROM intel_addresses WHERE domain = $1 AND last_hard_bounce_at > $2",
+) -> AppResult<Option<LearningFacts>> {
+    let row = sqlx::query_as::<_, (i64, String, i64)>(
+        r#"
+        SELECT
+            d.delivered,
+            d.learned_state,
+            (
+                SELECT count(*) FROM intel_addresses a
+                WHERE a.domain = d.domain AND a.last_hard_bounce_at > $2
+            )
+        FROM intel_domains d
+        WHERE d.domain = $1
+        "#,
     )
     .bind(domain)
     .bind(now - time::Duration::days(LEARNING_WINDOW_DAYS))
-    .fetch_one(&mut *connection)
-    .await?)
+    .fetch_optional(&mut *connection)
+    .await?;
+
+    Ok(row.map(|(delivered, stored, recent)| LearningFacts {
+        delivered,
+        stored: DomainState::parse(&stored),
+        recent_hard_bounced_addresses: recent,
+    }))
 }
 
 /// Whether a fresh cached lookup shows the throwaway shape; `None` without a fresh lookup.
@@ -367,33 +406,20 @@ pub async fn fresh_throwaway_shape(
         .and_then(|cached| assess(domain, &cached.records).throwaway))
 }
 
-/// Applies the learning rule to `domain` and stores the result when it is settled and
-/// different, logging the change at `warn`. Returns the state the verdict uses.
+/// Applies the learning rule to `domain` and stores the settled state when it changed.
+/// Returns the state the verdict uses (`ok` for a domain never seen).
 pub async fn refresh_learned_state(
     connection: &mut PgConnection,
     domain: &str,
     now: OffsetDateTime,
     throwaway: Option<bool>,
 ) -> AppResult<DomainState> {
-    let Some((delivered, stored)) = sqlx::query_as::<_, (i64, String)>(
-        "SELECT delivered, learned_state FROM intel_domains WHERE domain = $1",
-    )
-    .bind(domain)
-    .fetch_optional(&mut *connection)
-    .await?
-    else {
+    let Some(facts) = load_learning_facts(&mut *connection, domain, now).await? else {
         return Ok(DomainState::Ok);
     };
-
-    settle_learned_state(
-        connection,
-        domain,
-        now,
-        throwaway,
-        delivered,
-        DomainState::parse(&stored),
-    )
-    .await
+    let learned = facts.learn(domain, throwaway);
+    store_learned_state(connection, domain, now, &facts, learned, throwaway).await?;
+    Ok(learned.state)
 }
 
 /// [`refresh_learned_state`] with the domain's deliveries and stored state already known.
@@ -405,61 +431,105 @@ async fn settle_learned_state(
     delivered: i64,
     stored: DomainState,
 ) -> AppResult<DomainState> {
-    let recent = recent_hard_bounced_addresses(&mut *connection, domain, now).await?;
-    let learned = learn(LearningInput {
+    let recent = sqlx::query_scalar::<_, i64>(
+        "SELECT count(*) FROM intel_addresses WHERE domain = $1 AND last_hard_bounce_at > $2",
+    )
+    .bind(domain)
+    .bind(now - time::Duration::days(LEARNING_WINDOW_DAYS))
+    .fetch_one(&mut *connection)
+    .await?;
+    let facts = LearningFacts {
+        delivered,
+        stored,
         recent_hard_bounced_addresses: recent,
-        delivered_ever: delivered > 0,
-        provider: lists().is_provider(domain),
-        throwaway,
-    });
-
-    if let Some(settled) = learned.settled
-        && settled != stored
-    {
-        let changed = sqlx::query(
-            r#"
-            UPDATE intel_domains
-            SET learned_state = $2, learned_changed_at = $3, updated_at = now()
-            WHERE domain = $1 AND learned_state = $4
-            "#,
-        )
-        .bind(domain)
-        .bind(settled.as_str())
-        .bind(now)
-        .bind(stored.as_str())
-        .execute(&mut *connection)
-        .await?
-        .rows_affected();
-
-        if changed > 0 {
-            tracing::warn!(
-                domain,
-                from = stored.as_str(),
-                to = settled.as_str(),
-                recent_hard_bounced_addresses = recent,
-                delivered,
-                throwaway_shape = ?throwaway,
-                window_days = LEARNING_WINDOW_DAYS,
-                "learned domain state changed"
-            );
-        }
-    }
-
+    };
+    let learned = facts.learn(domain, throwaway);
+    store_learned_state(connection, domain, now, &facts, learned, throwaway).await?;
     Ok(learned.state)
 }
 
+/// Writes `learned.settled` if it differs from the state the facts were read with
+/// (compare-and-set, so a concurrent change wins), and logs the change.
+pub async fn store_learned_state(
+    connection: &mut PgConnection,
+    domain: &str,
+    now: OffsetDateTime,
+    facts: &LearningFacts,
+    learned: Learned,
+    throwaway: Option<bool>,
+) -> AppResult<()> {
+    let Some(settled) = learned.settled.filter(|settled| *settled != facts.stored) else {
+        return Ok(());
+    };
+
+    let changed = sqlx::query(
+        r#"
+        UPDATE intel_domains
+        SET learned_state = $2, learned_changed_at = $3, updated_at = now()
+        WHERE domain = $1 AND learned_state = $4
+        "#,
+    )
+    .bind(domain)
+    .bind(settled.as_str())
+    .bind(now)
+    .bind(facts.stored.as_str())
+    .execute(&mut *connection)
+    .await?
+    .rows_affected();
+
+    if changed > 0 {
+        tracing::warn!(
+            domain,
+            from = facts.stored.as_str(),
+            to = settled.as_str(),
+            recent_hard_bounced_addresses = facts.recent_hard_bounced_addresses,
+            delivered = facts.delivered,
+            throwaway_shape = ?throwaway,
+            window_days = LEARNING_WINDOW_DAYS,
+            "learned domain state changed"
+        );
+    }
+    Ok(())
+}
+
+/// Lookups [`refresh_learned_domains`] makes per run, at most.
+pub const REFRESH_LOOKUPS_PER_RUN: usize = 25;
+
 /// Re-applies the learning rule to every domain with a learned state other than `ok`, so
-/// states end when their bounces leave the window. Returns how many were looked at.
-pub async fn refresh_learned_domains(pool: &PgPool, now: OffsetDateTime) -> AppResult<usize> {
-    let domains = sqlx::query_scalar::<_, String>(
-        "SELECT domain FROM intel_domains WHERE learned_state <> 'ok' ORDER BY domain LIMIT 1000",
+/// states end when their bounces leave the window. A check refuses a blocked domain without
+/// looking it up, so a blocked domain whose cached lookup is no longer fresh is looked up here
+/// (one at a time, at most [`REFRESH_LOOKUPS_PER_RUN`] per run): a changed shape still moves
+/// it. Returns how many domains were looked at.
+pub async fn refresh_learned_domains(
+    pool: &PgPool,
+    dns: &dyn MailDns,
+    now: OffsetDateTime,
+) -> AppResult<usize> {
+    let domains = sqlx::query_as::<_, (String, String)>(
+        "SELECT domain, learned_state FROM intel_domains WHERE learned_state <> 'ok' ORDER BY domain LIMIT 1000",
     )
     .fetch_all(pool)
     .await?;
 
-    let mut connection = pool.acquire().await?;
-    for domain in &domains {
-        let throwaway = fresh_throwaway_shape(&mut connection, domain, now).await?;
+    let mut lookups = 0;
+    for (domain, state) in &domains {
+        let mut connection = pool.acquire().await?;
+        let mut throwaway = fresh_throwaway_shape(&mut connection, domain, now).await?;
+        if throwaway.is_none()
+            && DomainState::parse(state) == DomainState::Blocked
+            && lookups < REFRESH_LOOKUPS_PER_RUN
+        {
+            drop(connection);
+            lookups += 1;
+            throwaway = match lookup_and_cache(dns, pool, domain, BACKGROUND_LOOKUP_LIMIT).await {
+                Ok(records) => assess(domain, &records).throwaway,
+                Err(error) => {
+                    tracing::info!(%error, domain, "mail record lookup for a blocked domain failed");
+                    None
+                }
+            };
+            connection = pool.acquire().await?;
+        }
         refresh_learned_state(&mut connection, domain, now, throwaway).await?;
     }
     Ok(domains.len())
@@ -527,6 +597,8 @@ where
 pub struct StoredEvidence {
     pub address: Option<AddressRecord>,
     pub domain: Option<DomainRecord>,
+    /// `None` for a domain never seen.
+    pub learning: Option<LearningFacts>,
     pub manual: Option<ManualAction>,
     pub dns: Option<CachedDns>,
 }
@@ -558,6 +630,7 @@ pub async fn load_evidence(
     pool: &PgPool,
     address_hash: &str,
     domain: &str,
+    now: OffsetDateTime,
 ) -> AppResult<StoredEvidence> {
     let mut connection = pool.acquire().await?;
 
@@ -577,6 +650,11 @@ pub async fn load_evidence(
     .await?
     .map(DomainRecord::from);
 
+    let learning = match domain_record {
+        Some(_) => load_learning_facts(&mut connection, domain, now).await?,
+        None => None,
+    };
+
     let manual = manual_action(&mut *connection, domain).await?;
 
     let dns = load_dns(&mut connection, domain).await?;
@@ -584,6 +662,7 @@ pub async fn load_evidence(
     Ok(StoredEvidence {
         address,
         domain: domain_record,
+        learning,
         manual,
         dns,
     })
