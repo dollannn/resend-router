@@ -598,3 +598,42 @@ async fn reading_a_cached_row_marks_it_read() {
 
     app.cleanup().await;
 }
+
+#[tokio::test]
+async fn a_missing_domain_is_cached_for_an_hour_only() {
+    let app = app().await;
+    app.dns.set(
+        "gone.example",
+        StubAnswer::Records(MailRecords {
+            domain_exists: false,
+            mx_hosts: vec![],
+            null_mx: false,
+            mx_resolves: false,
+            has_address: false,
+            spf: None,
+        }),
+    );
+
+    assert_verdict(
+        &app.check("a@gone.example", "signup").await,
+        "refuse",
+        &["domain_no_mail"],
+    );
+    app.check("b@gone.example", "signup").await;
+    app.check("a@still-here.example", "signup").await;
+    assert_eq!(app.dns.lookup_count(), 2, "both cached");
+
+    sqlx::query("UPDATE intel_domain_dns SET checked_at = now() - interval '61 minutes'")
+        .execute(&app.db.pool)
+        .await
+        .unwrap();
+    app.check("c@gone.example", "signup").await;
+    app.check("b@still-here.example", "signup").await;
+    assert_eq!(
+        app.dns.lookup_count(),
+        3,
+        "only the missing domain is looked up again"
+    );
+
+    app.cleanup().await;
+}

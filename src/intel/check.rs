@@ -3,7 +3,7 @@
 use super::{
     Intel,
     address::{domain_part_lossy, parse_address},
-    dns::{DNS_TIME_LIMIT, assess},
+    dns::{DNS_TIME_LIMIT, MailRecords, assess},
     learning::{AddressState, DomainState, ManualAction, effective_domain_state},
     lists::lists,
     store::{self, CachedDns},
@@ -16,8 +16,10 @@ use time::OffsetDateTime;
 
 /// Limit for everything after authentication, so the call answers within 3 seconds.
 pub const CHECK_TIME_LIMIT: Duration = Duration::from_millis(2_700);
-/// Successful mail-record lookups are reused for a day.
+/// Successful mail-record lookups are reused for a day...
 pub const DNS_CACHE_TTL: time::Duration = time::Duration::days(1);
+/// ...except "this domain does not exist" (NXDOMAIN), which may change soon after.
+pub const DNS_MISSING_DOMAIN_CACHE_TTL: time::Duration = time::Duration::hours(1);
 /// A cache row's `last_read_at` is refreshed at most this often (pruning works in days).
 pub const DNS_READ_TOUCH_INTERVAL: time::Duration = time::Duration::days(1);
 
@@ -172,7 +174,7 @@ async fn resolve_dns(
 ) -> (DnsOutcome, &'static str) {
     let now = OffsetDateTime::now_utc();
     if let Some(cached) = cached
-        && now - cached.checked_at < DNS_CACHE_TTL
+        && now - cached.checked_at < cache_ttl(&cached.records)
     {
         if now - cached.last_read_at >= DNS_READ_TOUCH_INTERVAL
             && let Err(error) = store::touch_dns(&intel.pool, domain, now).await
@@ -208,6 +210,14 @@ async fn resolve_dns(
 /// database or DNS fails open (`domain_unknown`), but the in-memory throwaway list still
 /// applies, so a listed domain is refused for `signup` and `user_sent`. Manual entries cannot
 /// be read here, so a listed domain that was allowed by hand is refused too.
+fn cache_ttl(records: &MailRecords) -> time::Duration {
+    if records.domain_exists {
+        DNS_CACHE_TTL
+    } else {
+        DNS_MISSING_DOMAIN_CACHE_TTL
+    }
+}
+
 fn fallback(domain: String, purpose: Purpose, why: &'static str) -> CheckOutcome {
     let listed = lists().is_disposable(&domain);
     let mut reasons = vec![Reason::DomainUnknown];
