@@ -574,3 +574,27 @@ async fn suppressed_address_is_refused_without_feeding_rates_or_learning() {
 
     app.cleanup().await;
 }
+
+#[tokio::test]
+async fn reading_a_cached_row_marks_it_read() {
+    let app = app().await;
+    app.check("a@touched.example", "signup").await;
+    sqlx::query(
+        "UPDATE intel_domain_dns SET checked_at = now() - interval '2 hours', last_read_at = now() - interval '40 days'",
+    )
+    .execute(&app.db.pool)
+    .await
+    .unwrap();
+
+    app.check("b@touched.example", "signup").await;
+
+    assert_eq!(app.dns.lookup_count(), 1, "served from the cache");
+    assert_eq!(
+        app.db
+            .count("SELECT count(*) FROM intel_domain_dns WHERE last_read_at > now() - interval '1 minute'")
+            .await,
+        1
+    );
+
+    app.cleanup().await;
+}

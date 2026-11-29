@@ -7,7 +7,7 @@ use crate::{
     intel::{
         Intel,
         backfill::{self, BackfillResult},
-        health,
+        health, prune,
     },
     retention,
 };
@@ -17,7 +17,7 @@ use tokio::{sync::watch, time::Instant};
 
 /// How often the sending health check runs.
 pub const HEALTH_CHECK_INTERVAL: Duration = Duration::from_secs(5 * 60);
-/// How often retention runs.
+/// How often event retention and intelligence retention run.
 pub const RETENTION_INTERVAL: Duration = Duration::from_secs(60 * 60);
 
 pub fn is_needed(config: &Config) -> bool {
@@ -39,6 +39,7 @@ pub async fn run(
     // Retention must not delete events before the backfill has read them.
     let mut backfilled = intel.is_none();
     let mut last_retention: Option<Instant> = None;
+    let mut last_intel_prune: Option<Instant> = None;
 
     loop {
         if *shutdown.borrow() {
@@ -60,6 +61,20 @@ pub async fn run(
             {
                 Ok(raised) => tracing::debug!(raised, "sending health check finished"),
                 Err(error) => tracing::error!(%error, "sending health check failed"),
+            }
+
+            if backfilled && last_intel_prune.is_none_or(|at| at.elapsed() >= RETENTION_INTERVAL) {
+                last_intel_prune = Some(Instant::now());
+                match prune::prune(&intel.pool, OffsetDateTime::now_utc()).await {
+                    Ok(outcome) => tracing::info!(
+                        deleted_facts = outcome.facts,
+                        deleted_addresses = outcome.addresses,
+                        deleted_dns_rows = outcome.dns_rows,
+                        retention_days = prune::INTEL_RETENTION_DAYS,
+                        "email intelligence retention finished"
+                    ),
+                    Err(error) => tracing::error!(%error, "email intelligence retention failed"),
+                }
             }
         }
 

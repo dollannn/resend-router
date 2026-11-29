@@ -455,12 +455,14 @@ pub struct StoredEvidence {
 #[derive(Debug, Clone)]
 pub struct CachedDns {
     pub checked_at: OffsetDateTime,
+    pub last_read_at: OffsetDateTime,
     pub records: MailRecords,
 }
 
 #[derive(Debug, FromRow)]
 struct DnsRow {
     checked_at: OffsetDateTime,
+    last_read_at: OffsetDateTime,
     domain_exists: bool,
     mx_hosts: Vec<String>,
     null_mx: bool,
@@ -496,7 +498,8 @@ pub async fn load_evidence(
 
     let dns = sqlx::query_as::<_, DnsRow>(
         r#"
-        SELECT checked_at, domain_exists, mx_hosts, null_mx, mx_resolves, has_address, spf
+        SELECT checked_at, last_read_at, domain_exists, mx_hosts, null_mx, mx_resolves,
+               has_address, spf
         FROM intel_domain_dns
         WHERE domain = $1
         "#,
@@ -506,6 +509,7 @@ pub async fn load_evidence(
     .await?
     .map(|row| CachedDns {
         checked_at: row.checked_at,
+        last_read_at: row.last_read_at,
         records: MailRecords {
             domain_exists: row.domain_exists,
             mx_hosts: row.mx_hosts,
@@ -533,10 +537,12 @@ pub async fn save_dns(
     sqlx::query(
         r#"
         INSERT INTO intel_domain_dns (
-            domain, checked_at, domain_exists, mx_hosts, null_mx, mx_resolves, has_address, spf
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+            domain, checked_at, last_read_at, domain_exists, mx_hosts, null_mx, mx_resolves,
+            has_address, spf
+        ) VALUES ($1, $2, $2, $3, $4, $5, $6, $7, $8)
         ON CONFLICT (domain) DO UPDATE SET
             checked_at = EXCLUDED.checked_at,
+            last_read_at = EXCLUDED.last_read_at,
             domain_exists = EXCLUDED.domain_exists,
             mx_hosts = EXCLUDED.mx_hosts,
             null_mx = EXCLUDED.null_mx,
@@ -556,5 +562,15 @@ pub async fn save_dns(
     .execute(pool)
     .await?;
 
+    Ok(())
+}
+
+/// Records that a cached row was used, so idle-row pruning keeps it.
+pub async fn touch_dns(pool: &PgPool, domain: &str, read_at: OffsetDateTime) -> AppResult<()> {
+    sqlx::query("UPDATE intel_domain_dns SET last_read_at = $2 WHERE domain = $1")
+        .bind(domain)
+        .bind(read_at)
+        .execute(pool)
+        .await?;
     Ok(())
 }

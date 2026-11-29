@@ -18,6 +18,8 @@ use time::OffsetDateTime;
 pub const CHECK_TIME_LIMIT: Duration = Duration::from_millis(2_700);
 /// Successful mail-record lookups are reused for a day.
 pub const DNS_CACHE_TTL: time::Duration = time::Duration::days(1);
+/// A cache row's `last_read_at` is refreshed at most this often (pruning works in days).
+pub const DNS_READ_TOUCH_INTERVAL: time::Duration = time::Duration::days(1);
 
 #[derive(Debug, Clone, Serialize)]
 pub struct CheckResponse {
@@ -172,6 +174,11 @@ async fn resolve_dns(
     if let Some(cached) = cached
         && now - cached.checked_at < DNS_CACHE_TTL
     {
+        if now - cached.last_read_at >= DNS_READ_TOUCH_INTERVAL
+            && let Err(error) = store::touch_dns(&intel.pool, domain, now).await
+        {
+            tracing::warn!(%error, domain, "failed to mark cached mail records as read");
+        }
         return (DnsOutcome::Known(assess(domain, &cached.records)), "cache");
     }
 

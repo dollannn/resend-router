@@ -15,6 +15,7 @@ use resend_router::{
         Intel,
         backfill::{self, BackfillResult},
         health,
+        prune::{self, PruneOutcome},
     },
     resend::parse_event_for_routing,
     retention,
@@ -391,5 +392,102 @@ async fn alert_is_raised_once_per_domain_and_day_and_posted_signed() {
     );
 
     capture.stop();
+    app.cleanup().await;
+}
+
+#[tokio::test]
+async fn intelligence_retention_prunes_old_facts_idle_addresses_and_idle_dns_rows() {
+    let app = spawn_app(AppOptions::default()).await;
+    let intel = app.intel.clone().unwrap();
+    app.send_event(
+        "email.bounced",
+        SENDER,
+        "old@retained.example",
+        Some("Permanent"),
+    )
+    .await;
+    app.send_event("email.delivered", SENDER, "recent@retained.example", None)
+        .await;
+
+    // The bounce and its address are 396 days old; the delivery is 394 days old.
+    for (signal, days) in [("hard_bounce", 396), ("delivered", 394)] {
+        sqlx::query(
+            "UPDATE intel_facts SET event_at = now() - make_interval(days => $2) WHERE signal = $1",
+        )
+        .bind(signal)
+        .bind(days)
+        .execute(&app.db.pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            r#"
+            UPDATE intel_addresses
+            SET first_seen_at = now() - make_interval(days => $2),
+                last_event_at = now() - make_interval(days => $2)
+            WHERE address_hash = (SELECT recipient_hash FROM intel_facts WHERE signal = $1)
+            "#,
+        )
+        .bind(signal)
+        .bind(days)
+        .execute(&app.db.pool)
+        .await
+        .unwrap();
+    }
+
+    sqlx::query(
+        r#"
+        INSERT INTO intel_domain_dns
+            (domain, checked_at, last_read_at, domain_exists, mx_hosts, null_mx, mx_resolves, has_address, spf)
+        VALUES
+            ('fresh.example', now(), now(), true, '{mx.fresh.example}', false, true, true, NULL),
+            ('read-lately.example', now() - interval '40 days', now() - interval '5 days', true, '{mx.read-lately.example}', false, true, true, NULL),
+            ('idle.example', now() - interval '31 days', now() - interval '31 days', true, '{mx.idle.example}', false, true, true, NULL)
+        "#,
+    )
+    .execute(&app.db.pool)
+    .await
+    .unwrap();
+
+    let outcome = prune::prune(&intel.pool, OffsetDateTime::now_utc())
+        .await
+        .unwrap();
+    assert_eq!(
+        outcome,
+        PruneOutcome {
+            facts: 1,
+            addresses: 1,
+            dns_rows: 1
+        }
+    );
+    assert_eq!(prune::INTEL_RETENTION_DAYS, 395);
+
+    let signals = sqlx::query_scalar::<_, String>("SELECT signal FROM intel_facts")
+        .fetch_all(&app.db.pool)
+        .await
+        .unwrap();
+    assert_eq!(signals, ["delivered"]);
+    let dns =
+        sqlx::query_scalar::<_, String>("SELECT domain FROM intel_domain_dns ORDER BY domain")
+            .fetch_all(&app.db.pool)
+            .await
+            .unwrap();
+    assert_eq!(dns, ["fresh.example", "read-lately.example"]);
+
+    // Domain rows stay, with their counters.
+    let old = app.check("old@retained.example", "signup").await;
+    assert_eq!(old["address"]["known"], false);
+    assert_eq!(old["domain"]["hard_bounces"], 1);
+    assert_eq!(old["domain"]["delivered"], 1);
+    let recent = app.check("recent@retained.example", "signup").await;
+    assert_eq!(recent["address"]["known"], true);
+
+    // A second run finds nothing more.
+    assert_eq!(
+        prune::prune(&intel.pool, OffsetDateTime::now_utc())
+            .await
+            .unwrap(),
+        PruneOutcome::default()
+    );
+
     app.cleanup().await;
 }
