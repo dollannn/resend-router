@@ -353,6 +353,20 @@ async fn forgetting_one_address_removes_it_and_recomputes_its_domain() {
         .unwrap(),
         0
     );
+    // Its facts keep no Resend email id either (it joins to the raw event).
+    assert_eq!(
+        app.db
+            .count("SELECT count(*) FROM intel_facts WHERE recipient_hash IS NULL AND resend_email_id IS NOT NULL")
+            .await,
+        0
+    );
+    assert_eq!(
+        app.db
+            .count("SELECT count(*) FROM intel_facts WHERE recipient_hash IS NULL")
+            .await,
+        1,
+        "the fact row itself stays"
+    );
     let body = app.check(&forgotten, "signup").await;
     assert_eq!(body["address"]["known"], false);
     // Two bounced addresses remain: suspect, recomputed with the cached shape.

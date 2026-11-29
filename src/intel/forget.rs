@@ -108,7 +108,8 @@ struct ForgottenAddress {
     state: String,
 }
 
-/// Forgets one address: its row goes, its facts keep no link to it, and its bounces and
+/// Forgets one address: its row goes, its facts keep no link to it (neither the digest nor the
+/// Resend email id), and its bounces and
 /// complaints leave its domain's counters. The domain keeps the address's deliveries: that mail
 /// was once delivered at the domain is not personal once the address row is gone, and taking
 /// it away could make the domain `suspect` or `blocked` for everyone else there. The domain's
@@ -133,8 +134,11 @@ pub async fn forget_address(
     .fetch_optional(&mut *transaction)
     .await?;
 
-    let facts =
-        sqlx::query("UPDATE intel_facts SET recipient_hash = NULL WHERE recipient_hash = $1")
+    // The Resend email id goes too: it joins to `webhook_events`, whose raw body holds the
+    // address in clear. The svix id stays, for deduplication.
+    let facts = sqlx::query(
+        "UPDATE intel_facts SET recipient_hash = NULL, resend_email_id = NULL WHERE recipient_hash = $1",
+    )
             .bind(&hash)
             .execute(&mut *transaction)
             .await?

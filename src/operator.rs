@@ -5,6 +5,7 @@
 //! ```text
 //! resend-router forget-address --reason <text>          the address is read from standard input
 //! resend-router forget-bounces --from <RFC 3339> --to <RFC 3339> --reason <text> [--dry-run]
+//!                              [--allow-long-range]
 //! ```
 //!
 //! The address is never taken from the command line, so it lands in no shell history or
@@ -31,6 +32,9 @@ pub const EXIT_OK: i32 = 0;
 pub const EXIT_FAILED: i32 = 1;
 pub const EXIT_USAGE: i32 = 2;
 
+/// `forget-bounces` refuses a longer range unless `--allow-long-range` is given.
+pub const MAX_RANGE: time::Duration = time::Duration::days(7);
+
 /// Standard input longer than this is refused (an address is at most 254 bytes).
 const MAX_STDIN_BYTES: u64 = 1024;
 
@@ -40,7 +44,9 @@ usage:
   resend-router forget-address --reason <text>
       forget one address, read from standard input (never from the command line)
   resend-router forget-bounces --from <RFC 3339> --to <RFC 3339> --reason <text> [--dry-run]
-      forget the hard bounces and suppressions that happened in [from, to)
+                               [--allow-long-range]
+      forget the hard bounces and suppressions that happened in [from, to); a range over
+      7 days needs --allow-long-range
 The reason is kept in the audit row; it must not contain an address or a digest.";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -66,6 +72,7 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
     let mut from = None;
     let mut to = None;
     let mut dry_run = false;
+    let mut allow_long_range = false;
 
     let mut rest = rest.iter();
     while let Some(argument) = rest.next() {
@@ -87,6 +94,7 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
             "--from" => from = Some(value("--from")?),
             "--to" => to = Some(value("--to")?),
             "--dry-run" if inline.is_none() => dry_run = true,
+            "--allow-long-range" if inline.is_none() => allow_long_range = true,
             _ if name.starts_with("--") => {
                 return Err("unknown option".to_string());
             }
@@ -108,7 +116,7 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
     match command.as_str() {
         "help" | "--help" | "-h" => Ok(Command::Help),
         "forget-address" => {
-            if from.is_some() || to.is_some() || dry_run {
+            if from.is_some() || to.is_some() || dry_run || allow_long_range {
                 return Err("forget-address takes only --reason".to_string());
             }
             Ok(Command::ForgetAddress { reason: reason()? })
@@ -122,6 +130,13 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
             let range = time(from, "--from")?..time(to, "--to")?;
             if range.start >= range.end {
                 return Err("--from must be before --to".to_string());
+            }
+            // There is no undo: a typo in the year must not forget a year.
+            if range.end - range.start > MAX_RANGE && !allow_long_range {
+                return Err(format!(
+                    "the range is longer than {} days; check --from and --to, and add --allow-long-range if it is meant",
+                    MAX_RANGE.whole_days()
+                ));
             }
             Ok(Command::ForgetBounces {
                 range,
@@ -139,7 +154,9 @@ fn read_address() -> Result<NormalizedAddress, String> {
     let stdin = std::io::stdin();
     let mut input = String::new();
     if stdin.is_terminal() {
-        eprint!("Address to forget (read here, never printed): ");
+        eprint!(
+            "Type the address to forget and press Enter. Your terminal shows what you type; the router does not print or log it: "
+        );
         let _ = std::io::stderr().flush();
         stdin
             .lock()
@@ -424,6 +441,27 @@ mod tests {
             )
             .is_err()
         );
+        // Over 7 days only when meant.
+        let long = |extra: &[&str]| {
+            let mut list = vec![
+                "forget-bounces",
+                "--from",
+                "2025-11-28T10:00:00Z",
+                "--to",
+                "2026-11-28T14:00:00Z",
+                "--reason",
+                "outage",
+            ];
+            list.extend_from_slice(extra);
+            parse(&args(&list))
+        };
+        assert!(long(&[]).unwrap_err().contains("--allow-long-range"));
+        assert!(matches!(
+            long(&["--allow-long-range"]),
+            Ok(Command::ForgetBounces { .. })
+        ));
+        assert!(bounces("2026-11-21T10:00:00Z", "2026-11-28T10:00:00Z", "x").is_ok());
+        assert!(bounces("2026-11-21T10:00:00Z", "2026-11-28T10:00:01Z", "x").is_err());
         assert!(parse(&args(&["forget-everything"])).is_err());
         assert!(
             parse(&args(&["forget-address"])).is_err(),

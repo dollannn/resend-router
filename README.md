@@ -199,13 +199,17 @@ resend-router forget-bounces --from 2026-11-28T10:00:00Z --to 2026-11-28T14:00:0
 resend-router forget-bounces --from 2026-11-28T10:00:00Z --to 2026-11-28T14:00:00Z \
   --reason "provider X rejected all mail, ticket 123"
 
-# Forget one address. Type it when asked (or pipe it in); it is never a command-line argument,
-# so it lands in no shell history or process list, and nothing prints it.
+# Forget one address. Type it at the prompt (your terminal shows it while you type; the router
+# never prints or logs it), or read it from a file you then delete. Never `echo addr |`: that
+# puts it in the shell history. It is never a command-line argument.
 resend-router forget-address --reason "the person asked by mail, ticket 456"
+resend-router forget-address --reason "ticket 456" < /tmp/address.txt
 ```
 
+A range longer than 7 days is refused unless `--allow-long-range` is given: there is no undo.
+
 - `forget-bounces` forgets the hard bounces and suppressions whose event time is in `[from, to)`: an address is set back to what its other events say (`ok`, unless a hard bounce or suppression outside the range is not followed by a delivery; a complaint stays), its counters lose the forgotten ones, and so does its domain's. It also corrects addresses whose last bounce is in the range when the facts themselves are already gone (facts are kept 35 days); a bounce older than the facts cannot be dated any more and does not keep an address refused. The facts stay (so a replayed webhook is still a duplicate) and are marked forgotten, so running the same range again changes nothing. A bounce webhook from the range that arrives later (Resend retries for a while) is learned as usual; run the command again then.
-- `forget-address` deletes the address's row, unlinks its facts from it (the rows stay, without the digest) and takes its counts out of its domain's counters.
+- `forget-address` is un-learning, not erasure. It deletes the address's row, unlinks its facts from it (the rows stay, without the digest and without Resend's email id; the svix id stays, for deduplication), and takes its bounces and complaints out of its domain's counters. The domain keeps the address's deliveries: that mail was once delivered at the domain is not personal once the address row is gone, and removing it could make the domain `suspect` or `blocked` for everyone else there. **It does not remove** the routed events in `webhook_events`, whose raw bodies hold the address in clear: they are kept for ever unless `EVENT_RETENTION_DAYS` is set, which deletes them that many days after their deliveries finished. Nor does it remove anything at Resend, or what the destinations received.
 - **Domain learning is recomputed, not cleared.** The learning rule reads only per-address facts (each address's last hard bounce within 30 days, the domain's deliveries), so once those are corrected the rule gives exactly the state the remaining events justify, and what other, real bounces taught is kept. A domain blocked only by the outage's bounces is `ok` again.
 - Each run prints its counts, logs one `warn` line (`operator forgot learned email intelligence`, with the counts and the reason) and writes one row to `intel_audit` with the counts and the reason; `--dry-run` writes no row. Neither ever holds an address or a digest; a reason containing `@` or 32 hex digits in a row is refused. `--reason` is required, at most 500 characters.
 - Also remove the addresses from Resend's suppression list. Otherwise Resend keeps refusing to send to them, each attempt is an `email.suppressed` event, and the router learns them as bounced again.
