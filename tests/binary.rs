@@ -303,3 +303,69 @@ async fn an_unknown_subcommand_exits_2_without_touching_a_database_or_listening(
         "nothing listens on the service's address"
     );
 }
+
+#[tokio::test]
+async fn a_start_with_no_arguments_serves_healthz() {
+    let db = TestDb::new().await;
+    let mut env = Env::for_db(&db);
+    env.hash_key = None;
+    let mut server = Server::start(&env);
+    assert!(
+        server.wait_for("resend-router listening", Duration::from_secs(30)),
+        "{}",
+        server.log()
+    );
+    assert_eq!(get(&format!("http://{}/healthz", env.bind)).await, 204);
+    assert_eq!(get(&format!("http://{}/readyz", env.bind)).await, 204);
+    server.stop();
+    db.cleanup().await;
+}
+
+/// Round 6, S3: a second router started where one already runs stops at the port, before any
+/// worker can claim a queued delivery.
+#[tokio::test]
+async fn a_second_router_on_a_taken_port_claims_nothing() {
+    let db = TestDb::new().await;
+    // A queued delivery, due now.
+    sqlx::raw_sql(
+        r#"
+        INSERT INTO webhook_events (id, source_svix_id, source_svix_timestamp, received_at,
+                                    raw_body, headers, matched_destination_count)
+        VALUES ('00000000-0000-0000-0000-000000000001', 'msg_queued', '1800000000', now(),
+                '{}', '{}', 1);
+        INSERT INTO delivery_jobs (id, event_id, destination_name, destination_url, status,
+                                   next_attempt_at, deadline_at)
+        VALUES ('00000000-0000-0000-0000-000000000002', '00000000-0000-0000-0000-000000000001',
+                'routed', 'http://127.0.0.1:9/unused', 'queued', now(), now() + interval '1 hour');
+        "#,
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    // The running router holds the port.
+    let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut env = Env::for_db(&db);
+    env.bind = held.local_addr().unwrap().to_string();
+
+    let started = Instant::now();
+    let (code, output) = env.run(&[], "");
+    assert_ne!(code, Some(0), "{output}");
+    assert!(
+        output.to_lowercase().contains("address already in use")
+            || output.to_lowercase().contains("addrinuse"),
+        "{output}"
+    );
+    assert!(started.elapsed() < Duration::from_secs(5));
+    let status = sqlx::query_scalar::<_, String>("SELECT status FROM delivery_jobs")
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(status, "queued", "nothing was claimed");
+    assert_eq!(
+        db.count("SELECT count(*) FROM delivery_jobs WHERE locked_by IS NOT NULL")
+            .await,
+        0
+    );
+    drop(held);
+    db.cleanup().await;
+}

@@ -50,6 +50,10 @@ async fn main() -> AppResult<()> {
         "destinations configured; the others are signed with ROUTER_SIGNING_SECRET"
     );
     let config = Arc::new(config);
+    // The port first, before the database and before any worker can claim a job: a second
+    // router started by mistake (the bare binary typed into the service's container) stops
+    // here, having claimed nothing.
+    let listener = TcpListener::bind(config.server_bind).await?;
     let pool = PgPoolOptions::new()
         .max_connections(config.database_max_connections)
         .connect(&config.database_url)
@@ -93,7 +97,6 @@ async fn main() -> AppResult<()> {
         (intel, recorder)
     });
 
-    let listener = TcpListener::bind(config.server_bind).await?;
     tracing::info!(bind = %config.server_bind, "resend-router listening");
 
     axum::serve(

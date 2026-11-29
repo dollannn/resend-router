@@ -191,6 +191,8 @@ Domains are lowercase, without `@` or a trailing dot. A manual entry applies to 
 
 A provider that rejects our mail for a few hours makes many good addresses hard bounce, and the router then refuses them for up to 395 days. The records are under a keyed digest, so SQL cannot find one address. Two subcommands of the same binary undo it. They run inside the service, with its variables, for example `railway ssh` into the service and then:
 
+**Never run the bare `resend-router` (without a subcommand) in the service's container.** That starts a second router next to the running one. It binds the port before anything else, so it stops at once with "address in use", before it connects to the database or a worker claims a delivery; still, type a subcommand only.
+
 ```bash
 # See what forgetting the bounces of a time range would change (nothing is written):
 resend-router forget-bounces --from 2026-11-28T10:00:00Z --to 2026-11-28T14:00:00Z \
