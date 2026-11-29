@@ -70,14 +70,14 @@ Optional variables added with email intelligence and retention. Leaving all of t
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `INTEL_HASH_KEY` | unset (off) | Turns on email intelligence. Key for HMAC-SHA256 of recipient addresses, at least 32 characters. Never change it once set: hashes made under another key match nothing. |
+| `INTEL_HASH_KEY` | unset (off) | Turns on email intelligence. Key for HMAC-SHA256 of recipient addresses, at least 32 characters after surrounding whitespace is trimmed (as it is for the token digests). Never change it once set: hashes made under another key match nothing. |
 | `INTEL_CLIENTS_JSON` | `[]` | Clients of `/v1/*`: `[{"name": "stable", "token_sha256": "<64 hex>"}]`. Requires `INTEL_HASH_KEY`. |
 | `ALERT_WEBHOOK_URL` | unset | Where sending-health alerts are POSTed. Requires `INTEL_HASH_KEY`. |
 | `INTEL_CHECK_RATE_LIMIT_PER_MINUTE` | `600` | Requests per client per minute on `/v1/*`; more get `429`. |
 | `INTEL_DATABASE_MAX_CONNECTIONS` | `6` | Intelligence uses a pool of its own so it cannot take routing's connections; the recorder (up to four events at once), the maintenance task and the checks share it. |
 | `EVENT_RETENTION_DAYS` | unset (off) | Delete routed events this many days after their deliveries finished. Recommended: `30`. |
 
-A wrong value in any of these never stops the router: it logs one `error` naming the variable (never its value) and starts with that feature off, or with the default for the two numbers. (A short or blank key, malformed clients JSON, `INTEL_CLIENTS_JSON` or `ALERT_WEBHOOK_URL` without the key, a URL that is not http(s), a bad number.) Only the variables the router needed before still stop startup. If the DNS resolver cannot be built, mail-record checks are off (`domain_unknown`); if the intelligence tables cannot be prepared, intelligence is off.
+A wrong value in any of these never stops the router: it logs one `error` naming the variable (never its value) and starts with that feature off, or with the default for the two numbers. (A short or blank key, malformed clients JSON, `INTEL_CLIENTS_JSON` or `ALERT_WEBHOOK_URL` without the key, a URL that is not http(s), a bad number.) Only the variables the router needed before still stop startup. If the DNS resolver cannot be built, mail-record checks are off (`domain_unknown`); if the intelligence tables cannot be prepared within 10 seconds (lock and statement timeouts included), intelligence is off and routing starts.
 
 Only the SHA-256 of a client token is configured. Generate a token and its hash with:
 
@@ -115,7 +115,7 @@ The router sees every Resend event for the account, including the ones it does n
 
 ### What is recorded
 
-Routing is unchanged and comes first. The handler then hands the verified event to a bounded in-memory queue (1,024 events) without waiting and answers at once; one background task records events in order. When the queue is full the fact is dropped and counted (one `warn` a minute at most); a panic while recording is contained; on shutdown the task keeps recording for up to 5 seconds. Recording errors are logged, never returned to Resend.
+Routing is unchanged and comes first. The handler then hands the verified event to a bounded in-memory queue (8,192 events) without waiting and answers at once; a background task records up to 4 events at a time. When the queue is full the fact is dropped and counted (one `warn` a minute at most, and `recording.dropped_since_start` in `GET /v1/health/sending`); a panic while recording is contained; on shutdown the task keeps recording for up to 5 seconds. On the development machine it records about 2,000 events a second (`tests/recorder_throughput.rs`). Recording errors are logged, never returned to Resend.
 
 Only events that carry a signal leave a fact: `email.sent`, `email.delivered`, `email.bounced`, `email.complained`, `email.suppressed`. Opens, clicks, delays, failures, scheduling, inbound mail (`email.received`) and non-email events leave nothing. A fact (`intel_facts`, one row per event, deduplicated on `svix-id`) holds the event type, sender domain, recipient domain and hash, Resend email id, bounce type and subtype, the event's own time (`created_at`), the receive time, and the number of recipients. Unmatched events are still not forwarded and their raw body is not stored.
 
@@ -180,7 +180,7 @@ Every fact is three-valued: yes, no, or unknown. A fact is "no" only on an autho
 
 - A domain **cannot receive mail** when it has a null MX, or no MX and no address record, or MX hosts none of which resolves.
 - The **throwaway shape** is: the only MX is `mail.<the domain>`, the domain itself has no address record, and SPF is a single `ip4` mechanism (plus an optional `all`). It makes an address `risky`, never `refuse` by itself; it is also the condition for a learned `blocked`.
-- A result that leads to a refusal, or contains an unknown fact, is cached for 15 minutes; a clean positive result for a day. A lookup that failed altogether is not cached. At most 5 MX names and 512 characters of SPF are stored per domain.
+- A result that leads to a refusal, or contains an unknown fact, is cached for 15 minutes; a clean positive result for a day. A lookup that failed entirely (every query) leaves no cache row. At most 5 MX names and 512 characters of SPF are stored per domain.
 
 ### `POST /v1/check`
 
@@ -217,7 +217,7 @@ Anything else is `allow`; the reasons are listed either way. The call answers wi
 
 ### Sending health
 
-`GET /v1/health/sending` (same bearer tokens) returns, per sender domain, for the last 24 hours (exact, from the facts by event time) and the last 7 UTC days (from the daily table): `sent`, `delivered`, `hard_bounces`, `complaints`, `sends`, `hard_bounce_rate`, `complaint_rate`. Rates divide by `sends = max(sent, delivered + hard_bounces)`, so they stay meaningful if the webhook is not subscribed to `email.sent`; a rate is `null` when `sends` is 0. It also returns `learned_domains`: each recipient domain whose learned state is `suspect` or `blocked`, with its distinct hard-bounced addresses in the window, deliveries, and when the state last changed.
+`GET /v1/health/sending` (same bearer tokens) returns, per sender domain, for the last 24 hours (exact, from the facts by event time) and the last 7 UTC days (from the daily table): `sent`, `delivered`, `hard_bounces`, `complaints`, `sends`, `hard_bounce_rate`, `complaint_rate`. Rates divide by `sends = max(sent, delivered + hard_bounces)`, so they stay meaningful if the webhook is not subscribed to `email.sent`; a rate is `null` when `sends` is 0. It also returns `learned_domains`: each recipient domain whose learned state is `suspect` or `blocked`, with its distinct hard-bounced addresses in the window, deliveries, and when the state last changed; and `recording`: `dropped_since_start` (facts dropped because the queue was full, since this process started) and `pending`.
 
 Every 5 minutes the router checks the 7-day numbers. When a sender domain has at least 20 sends and a hard-bounce rate above 2% or a complaint rate above 0.05% (constants in `src/intel/health.rs`; set at about half of what Resend is understood to tolerate), it logs one `error` line per domain per UTC day with the numbers, and if `ALERT_WEBHOOK_URL` is set, POSTs:
 
@@ -234,7 +234,7 @@ The POST is signed like a forwarded delivery (same headers and signature input, 
 
 Retention is gentle: it starts no earlier than 3 minutes after startup (the first run is at the first maintenance tick after that, about 5 minutes in), runs hourly, deletes in batches of 100 with a 500 ms pause between full batches, and stops between batches when shutdown starts.
 
-- **Routed events**, with `EVENT_RETENTION_DAYS` set: an event (raw body and headers), its delivery jobs and their attempts are deleted once every job has `succeeded` or `failed` and the last one completed more than that many days ago. Events with a job still queued or retrying are kept. When intelligence is on, retention waits until the backfill has read the events. **Deduplication of a replayed Resend event (same `svix-id`) lasts only as long as its event is kept**: a replay after that is stored and forwarded again.
+- **Routed events**, with `EVENT_RETENTION_DAYS` set: an event (raw body and headers), its delivery jobs and their attempts are deleted once every job has `succeeded` or `failed` and the last one completed more than that many days ago. Events with a job still queued or retrying are kept. With `INTEL_HASH_KEY` set, event retention waits until the backfill has really finished once (its marker row), even when intelligence could not start. **Deduplication of a replayed Resend event (same `svix-id`) lasts only as long as its event is kept**: a replay after that is stored and forwarded again.
 - **Intelligence tables**, whenever intelligence is on (no variable): facts older than 35 days by event time (`FACT_RETENTION_DAYS` in `src/intel/prune.rs`; deduplication of facts lasts as long), address rows with no event for 395 days (`ADDRESS_RETENTION_DAYS`), and DNS cache rows neither read nor refreshed for 30 days (`DNS_CACHE_IDLE_DAYS`). Domain rows, the daily sender numbers and alerts are kept.
 
 ## Railway deployment
@@ -251,7 +251,7 @@ Migrations are embedded and run on startup. `migrations/` holds only the routing
 
 The email-intelligence tables (`intel_*`) are not sqlx migrations. They are created by `src/intel/schema.rs`, only when `INTEL_HASH_KEY` is set: idempotent steps, applied in one transaction under an advisory lock, recorded in `intel_schema_version`. A deploy without the intelligence variables touches nothing in the database.
 
-Rolling back is redeploying the old version. Older builds know nothing of the `intel_*` tables and ignore them; they can stay, or be dropped by hand once intelligence is no longer wanted.
+Rolling back is redeploying the old version. Older builds know nothing of the `intel_*` tables and ignore them; they can stay, or be dropped by hand once intelligence is no longer wanted. (Only if a pre-release build from commits `46b6df8..d59de42` ever ran against a database: it left `_sqlx_migrations` rows 2–4 and differently shaped `intel_*` tables there, so run `DELETE FROM _sqlx_migrations WHERE version >= 2;` and drop those `intel_*` tables before deploying this version.)
 
 ## Local development
 
