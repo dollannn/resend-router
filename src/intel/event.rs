@@ -15,7 +15,7 @@ use crate::{
 use serde_json::Value;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct IntelEvent {
     pub event_type: Option<String>,
     pub event_at: Option<OffsetDateTime>,
@@ -25,6 +25,22 @@ pub struct IntelEvent {
     pub recipients: Vec<String>,
     pub bounce_type: Option<String>,
     pub bounce_subtype: Option<String>,
+}
+
+/// Leaves out the recipients.
+impl std::fmt::Debug for IntelEvent {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("IntelEvent")
+            .field("event_type", &self.event_type)
+            .field("event_at", &self.event_at)
+            .field("email_id", &self.email_id)
+            .field("sender_domain", &self.sender_domain)
+            .field("recipients", &self.recipients.len())
+            .field("bounce_type", &self.bounce_type)
+            .field("bounce_subtype", &self.bounce_subtype)
+            .finish()
+    }
 }
 
 /// The deliverability meaning of one event for one recipient.
@@ -221,6 +237,12 @@ mod tests {
         )
         .unwrap();
         assert_eq!(suppressed.signal(), Some(Signal::Suppressed));
+    }
+
+    #[test]
+    fn debug_output_leaves_out_recipients() {
+        let event = parse_event(DOCS_BOUNCE).unwrap();
+        assert!(!format!("{event:?}").contains("delivered@resend.dev"));
     }
 
     #[test]

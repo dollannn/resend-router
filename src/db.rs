@@ -15,7 +15,7 @@ pub struct Db {
     pool: PgPool,
 }
 
-#[derive(Debug, Clone, FromRow)]
+#[derive(Clone, FromRow)]
 pub struct ClaimedJob {
     pub id: Uuid,
     pub event_id: Uuid,
@@ -26,6 +26,23 @@ pub struct ClaimedJob {
     pub locked_by: String,
     pub raw_body: Vec<u8>,
     pub headers: Json<Value>,
+}
+
+/// Leaves out the raw body and headers, which carry recipient addresses.
+impl std::fmt::Debug for ClaimedJob {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ClaimedJob")
+            .field("id", &self.id)
+            .field("event_id", &self.event_id)
+            .field("destination_name", &self.destination_name)
+            .field("destination_url", &self.destination_url)
+            .field("attempt_count", &self.attempt_count)
+            .field("deadline_at", &self.deadline_at)
+            .field("locked_by", &self.locked_by)
+            .field("raw_body_len", &self.raw_body.len())
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

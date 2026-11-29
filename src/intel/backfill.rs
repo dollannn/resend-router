@@ -21,7 +21,7 @@ pub enum BackfillResult {
     Interrupted,
 }
 
-#[derive(Debug, FromRow)]
+#[derive(FromRow)] // no Debug: raw_body carries addresses
 struct EventRow {
     id: Uuid,
     source_svix_id: String,

@@ -107,6 +107,15 @@ pub fn is_single_ip4_spf(spf: &str) -> bool {
     ip4_terms == 1
 }
 
+/// Used when no resolver could be built: every lookup is unknown, never a refusal.
+pub struct NoDns;
+
+impl MailDns for NoDns {
+    fn lookup<'a>(&'a self, _domain: &'a str) -> LookupFuture<'a> {
+        Box::pin(async { Err(DnsLookupError::Failed("no DNS resolver".to_string())) })
+    }
+}
+
 pub struct HickoryMailDns {
     resolver: TokioResolver,
 }

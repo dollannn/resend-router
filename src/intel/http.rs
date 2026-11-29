@@ -13,10 +13,20 @@ use serde::Deserialize;
 use std::{sync::Arc, time::Instant};
 use time::OffsetDateTime;
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 struct CheckRequest {
     address: String,
     purpose: Purpose,
+}
+
+/// Leaves out the address.
+impl std::fmt::Debug for CheckRequest {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("CheckRequest")
+            .field("purpose", &self.purpose)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Larger request bodies on `/v1/*` are refused with `413`.

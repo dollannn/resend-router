@@ -2,8 +2,13 @@ use resend_router::{
     config::Config,
     db::Db,
     delivery,
-    error::{AppError, AppResult},
-    intel::{Intel, dns::HickoryMailDns, lists::lists, schema},
+    error::AppResult,
+    intel::{
+        Intel,
+        dns::{HickoryMailDns, MailDns, NoDns},
+        lists::lists,
+        schema,
+    },
     maintenance, web,
 };
 use sqlx::postgres::PgPoolOptions;
@@ -20,7 +25,15 @@ const INTEL_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(2);
 async fn main() -> AppResult<()> {
     init_tracing();
 
-    let config = Arc::new(Config::from_env()?);
+    let (config, problems) = Config::from_env()?;
+    for problem in &problems {
+        tracing::error!(
+            variable = problem.variable,
+            problem = %problem.problem,
+            "invalid optional setting ignored; the feature it controls is off or at its default"
+        );
+    }
+    let config = Arc::new(config);
     let pool = PgPoolOptions::new()
         .max_connections(config.database_max_connections)
         .connect(&config.database_url)
@@ -98,8 +111,13 @@ async fn build_intel(config: &Config) -> AppResult<Option<Arc<Intel>>> {
             return Ok(None);
         }
     }
-    let dns = HickoryMailDns::new()
-        .map_err(|error| AppError::config(format!("cannot create DNS resolver: {error}")))?;
+    let dns: Arc<dyn MailDns> = match HickoryMailDns::new() {
+        Ok(dns) => Arc::new(dns),
+        Err(error) => {
+            tracing::error!(%error, "cannot create the DNS resolver; mail-record checks are off (domain_unknown)");
+            Arc::new(NoDns)
+        }
+    };
 
     tracing::info!(
         clients = intel_config.clients.len(),
@@ -109,11 +127,7 @@ async fn build_intel(config: &Config) -> AppResult<Option<Arc<Intel>>> {
         "email intelligence enabled"
     );
 
-    Ok(Some(Arc::new(Intel::new(
-        intel_config,
-        pool,
-        Arc::new(dns),
-    ))))
+    Ok(Some(Arc::new(Intel::new(intel_config, pool, dns))))
 }
 
 fn init_tracing() {

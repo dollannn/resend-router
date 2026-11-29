@@ -6,7 +6,7 @@ use url::Url;
 
 const THREE_DAYS_SECS: u64 = 3 * 24 * 60 * 60;
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Config {
     pub database_url: String,
     pub database_max_connections: u32,
@@ -38,13 +38,51 @@ pub struct IntelConfig {
     pub database_max_connections: u32,
 }
 
+/// A wrong optional setting: logged once at `error` naming the variable (never its value); the
+/// feature it controls starts off or with its default.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfigProblem {
+    pub variable: &'static str,
+    pub problem: String,
+}
+
+impl std::fmt::Debug for Config {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("Config")
+            .field("database_url", &"<redacted>")
+            .field("database_max_connections", &self.database_max_connections)
+            .field("server_bind", &self.server_bind)
+            .field("resend_webhook_secret", &"<redacted>")
+            .field(
+                "resend_signature_tolerance_secs",
+                &self.resend_signature_tolerance_secs,
+            )
+            .field("router_signing_secret", &"<redacted>")
+            .field("destinations", &self.destinations)
+            .field("delivery_worker_count", &self.delivery_worker_count)
+            .field("delivery_claim_limit", &self.delivery_claim_limit)
+            .field("delivery_timeout_secs", &self.delivery_timeout_secs)
+            .field("retry_window_secs", &self.retry_window_secs)
+            .field("warn_after_attempts", &self.warn_after_attempts)
+            .field("stale_delivery_lock_secs", &self.stale_delivery_lock_secs)
+            .field("worker_drain_timeout_secs", &self.worker_drain_timeout_secs)
+            .field("intel", &self.intel)
+            .field("event_retention_days", &self.event_retention_days)
+            .finish()
+    }
+}
+
 impl std::fmt::Debug for IntelConfig {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("IntelConfig")
             .field("hash_key", &"<redacted>")
             .field("clients", &self.clients)
-            .field("alert_webhook_url", &self.alert_webhook_url)
+            .field(
+                "alert_webhook_url",
+                &self.alert_webhook_url.as_ref().map(|_| "<redacted>"),
+            )
             .field(
                 "check_rate_limit_per_minute",
                 &self.check_rate_limit_per_minute,
@@ -82,30 +120,36 @@ pub struct DestinationConfig {
     pub catch_all: bool,
 }
 
+/// Reads variables by name; `Config::from_env` uses the process environment, tests a map.
+pub type Lookup<'a> = &'a dyn Fn(&str) -> Option<String>;
+
 impl Config {
-    pub fn from_env() -> AppResult<Self> {
-        let database_url = required_env("DATABASE_URL")?;
-        let database_max_connections = parse_env("DATABASE_MAX_CONNECTIONS", 5_u32)?;
-        let server_bind = parse_bind_addr()?;
-        let resend_webhook_secret = required_env("RESEND_WEBHOOK_SECRET")?;
+    /// The variables the router needed before email intelligence stop startup when they are
+    /// wrong, as before. The new optional ones never do: their problems are returned instead.
+    pub fn from_env() -> AppResult<(Self, Vec<ConfigProblem>)> {
+        Self::from_lookup(&|key| env::var(key).ok())
+    }
+
+    pub fn from_lookup(vars: Lookup<'_>) -> AppResult<(Self, Vec<ConfigProblem>)> {
+        let database_url = required_env(vars, "DATABASE_URL")?;
+        let database_max_connections = parse_env(vars, "DATABASE_MAX_CONNECTIONS", 5_u32)?;
+        let server_bind = parse_bind_addr(vars)?;
+        let resend_webhook_secret = required_env(vars, "RESEND_WEBHOOK_SECRET")?;
         let resend_signature_tolerance_secs =
-            parse_env("RESEND_SIGNATURE_TOLERANCE_SECS", 300_i64)?;
-        let router_signing_secret = required_env("ROUTER_SIGNING_SECRET")?;
-        let destinations = parse_destinations()?;
-        let delivery_worker_count = parse_env("DELIVERY_WORKERS", 2_usize)?;
-        let delivery_claim_limit = parse_env("DELIVERY_CLAIM_LIMIT", 5_i64)?;
-        let delivery_timeout_secs = parse_env("DELIVERY_TIMEOUT_SECS", 20_u64)?;
-        let retry_window_secs = parse_env("RETRY_WINDOW_SECS", THREE_DAYS_SECS)?;
-        let warn_after_attempts = parse_env("WARN_AFTER_ATTEMPTS", 10_i32)?;
-        let stale_delivery_lock_secs = parse_env("STALE_DELIVERY_LOCK_SECS", 5 * 60_i64)?;
-        let worker_drain_timeout_secs = parse_env("WORKER_DRAIN_TIMEOUT_SECS", 30_u64)?;
-        let intel = parse_intel_config()?;
-        let event_retention_days = match optional_env("EVENT_RETENTION_DAYS") {
-            Some(value) => Some(value.parse::<u32>().map_err(|error| {
-                AppError::config(format!("invalid EVENT_RETENTION_DAYS: {error}"))
-            })?),
-            None => None,
-        };
+            parse_env(vars, "RESEND_SIGNATURE_TOLERANCE_SECS", 300_i64)?;
+        let router_signing_secret = required_env(vars, "ROUTER_SIGNING_SECRET")?;
+        let destinations = parse_destinations(vars)?;
+        let delivery_worker_count = parse_env(vars, "DELIVERY_WORKERS", 2_usize)?;
+        let delivery_claim_limit = parse_env(vars, "DELIVERY_CLAIM_LIMIT", 5_i64)?;
+        let delivery_timeout_secs = parse_env(vars, "DELIVERY_TIMEOUT_SECS", 20_u64)?;
+        let retry_window_secs = parse_env(vars, "RETRY_WINDOW_SECS", THREE_DAYS_SECS)?;
+        let warn_after_attempts = parse_env(vars, "WARN_AFTER_ATTEMPTS", 10_i32)?;
+        let stale_delivery_lock_secs = parse_env(vars, "STALE_DELIVERY_LOCK_SECS", 5 * 60_i64)?;
+        let worker_drain_timeout_secs = parse_env(vars, "WORKER_DRAIN_TIMEOUT_SECS", 30_u64)?;
+
+        let mut problems = Vec::new();
+        let intel = parse_intel_config(vars, &mut problems);
+        let event_retention_days = parse_event_retention(vars, &mut problems);
 
         let config = Self {
             database_url,
@@ -127,7 +171,7 @@ impl Config {
         };
 
         config.validate()?;
-        Ok(config)
+        Ok((config, problems))
     }
 
     pub fn retry_window(&self) -> Duration {
@@ -226,16 +270,6 @@ impl Config {
             ));
         }
 
-        if self.event_retention_days == Some(0) {
-            return Err(AppError::config(
-                "EVENT_RETENTION_DAYS must be greater than zero",
-            ));
-        }
-
-        if let Some(intel) = &self.intel {
-            intel.validate()?;
-        }
-
         let mut names = HashSet::new();
         for destination in &self.destinations {
             destination.validate()?;
@@ -251,34 +285,6 @@ impl Config {
     }
 }
 
-impl IntelConfig {
-    fn validate(&self) -> AppResult<()> {
-        if self.hash_key.len() < MIN_INTEL_HASH_KEY_LEN {
-            return Err(AppError::config(format!(
-                "INTEL_HASH_KEY should be at least {MIN_INTEL_HASH_KEY_LEN} characters"
-            )));
-        }
-
-        if self.check_rate_limit_per_minute == 0 {
-            return Err(AppError::config(
-                "INTEL_CHECK_RATE_LIMIT_PER_MINUTE must be greater than zero",
-            ));
-        }
-
-        if self.database_max_connections == 0 {
-            return Err(AppError::config(
-                "INTEL_DATABASE_MAX_CONNECTIONS must be greater than zero",
-            ));
-        }
-
-        if let Some(url) = &self.alert_webhook_url {
-            validate_http_url("ALERT_WEBHOOK_URL", url)?;
-        }
-
-        Ok(())
-    }
-}
-
 fn is_valid_name(name: &str) -> bool {
     !name.trim().is_empty()
         && name.chars().all(|character| {
@@ -286,45 +292,36 @@ fn is_valid_name(name: &str) -> bool {
         })
 }
 
-fn validate_http_url(label: &str, raw: &str) -> AppResult<()> {
-    let url =
-        Url::parse(raw).map_err(|error| AppError::config(format!("invalid {label}: {error}")))?;
-    match url.scheme() {
-        "http" | "https" => Ok(()),
-        scheme => Err(AppError::config(format!(
-            "{label} uses unsupported url scheme `{scheme}`"
-        ))),
-    }
+fn is_http_url(raw: &str) -> bool {
+    Url::parse(raw).is_ok_and(|url| matches!(url.scheme(), "http" | "https"))
 }
 
-/// Parses `INTEL_CLIENTS_JSON`: `[{"name": "...", "token_sha256": "<64 hex>"}]`.
-pub fn parse_intel_clients(raw: &str) -> AppResult<Vec<IntelClientConfig>> {
-    let raw_clients = serde_json::from_str::<Vec<RawIntelClient>>(raw)
-        .map_err(|error| AppError::config(format!("invalid INTEL_CLIENTS_JSON: {error}")))?;
+/// Parses `INTEL_CLIENTS_JSON`: `[{"name": "...", "token_sha256": "<64 hex>"}]`. Error messages
+/// never quote the value (it holds token digests and names).
+pub fn parse_intel_clients(raw: &str) -> Result<Vec<IntelClientConfig>, String> {
+    let raw_clients = serde_json::from_str::<Vec<RawIntelClient>>(raw).map_err(|error| {
+        format!(
+            "is not a JSON list of {{\"name\", \"token_sha256\"}} (line {}, column {})",
+            error.line(),
+            error.column()
+        )
+    })?;
     let mut names = HashSet::new();
     let mut clients = Vec::with_capacity(raw_clients.len());
 
-    for client in raw_clients {
+    for (index, client) in raw_clients.into_iter().enumerate() {
         if !is_valid_name(&client.name) {
-            return Err(AppError::config(format!(
-                "intel client `{}` name may only contain ASCII letters, numbers, dots, dashes, and underscores",
-                client.name
-            )));
+            return Err(format!(
+                "entry {index}: name may only contain ASCII letters, numbers, dots, dashes, and underscores"
+            ));
         }
 
         if !names.insert(client.name.clone()) {
-            return Err(AppError::config(format!(
-                "duplicate intel client name `{}`",
-                client.name
-            )));
+            return Err(format!("entry {index}: duplicate name"));
         }
 
-        let token_sha256 = decode_sha256_hex(&client.token_sha256).ok_or_else(|| {
-            AppError::config(format!(
-                "intel client `{}` token_sha256 must be 64 hex characters",
-                client.name
-            ))
-        })?;
+        let token_sha256 = decode_sha256_hex(&client.token_sha256)
+            .ok_or_else(|| format!("entry {index}: token_sha256 must be 64 hex characters"))?;
         clients.push(IntelClientConfig {
             name: client.name,
             token_sha256,
@@ -349,34 +346,141 @@ fn decode_sha256_hex(input: &str) -> Option<[u8; 32]> {
     Some(output)
 }
 
-fn parse_intel_config() -> AppResult<Option<IntelConfig>> {
-    let hash_key = env::var("INTEL_HASH_KEY")
-        .ok()
-        .filter(|value| !value.is_empty());
-    let clients_raw = optional_env("INTEL_CLIENTS_JSON");
-    let alert_webhook_url = optional_env("ALERT_WEBHOOK_URL");
+fn problem(problems: &mut Vec<ConfigProblem>, variable: &'static str, text: &str) {
+    problems.push(ConfigProblem {
+        variable,
+        problem: text.to_string(),
+    });
+}
 
-    let Some(hash_key) = hash_key else {
-        if clients_raw.is_some() || alert_webhook_url.is_some() {
-            return Err(AppError::config(
-                "INTEL_CLIENTS_JSON and ALERT_WEBHOOK_URL require INTEL_HASH_KEY",
-            ));
+fn parse_intel_config(vars: Lookup<'_>, problems: &mut Vec<ConfigProblem>) -> Option<IntelConfig> {
+    let hash_key = vars("INTEL_HASH_KEY");
+    let clients_raw = optional_env(vars, "INTEL_CLIENTS_JSON");
+    let alert_raw = optional_env(vars, "ALERT_WEBHOOK_URL");
+
+    let off_without_key = |problems: &mut Vec<ConfigProblem>| {
+        if clients_raw.is_some() {
+            problem(
+                problems,
+                "INTEL_CLIENTS_JSON",
+                "is set but INTEL_HASH_KEY is not usable; ignored",
+            );
         }
-        return Ok(None);
+        if alert_raw.is_some() {
+            problem(
+                problems,
+                "ALERT_WEBHOOK_URL",
+                "is set but INTEL_HASH_KEY is not usable; ignored",
+            );
+        }
     };
 
-    let clients = match clients_raw {
-        Some(raw) => parse_intel_clients(&raw)?,
+    let hash_key = match hash_key {
+        None => {
+            off_without_key(problems);
+            return None;
+        }
+        Some(key) if key.trim().is_empty() => {
+            problem(
+                problems,
+                "INTEL_HASH_KEY",
+                "is blank; email intelligence is off",
+            );
+            off_without_key(problems);
+            return None;
+        }
+        Some(key) if key.len() < MIN_INTEL_HASH_KEY_LEN => {
+            problem(
+                problems,
+                "INTEL_HASH_KEY",
+                &format!(
+                    "is shorter than {MIN_INTEL_HASH_KEY_LEN} characters; email intelligence is off"
+                ),
+            );
+            off_without_key(problems);
+            return None;
+        }
+        Some(key) => key,
+    };
+
+    let clients = match clients_raw.as_deref().map(parse_intel_clients) {
         None => Vec::new(),
+        Some(Ok(clients)) => clients,
+        Some(Err(message)) => {
+            problem(
+                problems,
+                "INTEL_CLIENTS_JSON",
+                &format!("{message}; no client can use /v1"),
+            );
+            Vec::new()
+        }
     };
 
-    Ok(Some(IntelConfig {
+    let alert_webhook_url = match alert_raw {
+        Some(url) if is_http_url(&url) => Some(url),
+        Some(_) => {
+            problem(
+                problems,
+                "ALERT_WEBHOOK_URL",
+                "is not an http or https URL; alerts are only logged",
+            );
+            None
+        }
+        None => None,
+    };
+
+    Some(IntelConfig {
         hash_key: hash_key.into_bytes(),
         clients,
         alert_webhook_url,
-        check_rate_limit_per_minute: parse_env("INTEL_CHECK_RATE_LIMIT_PER_MINUTE", 600_u32)?,
-        database_max_connections: parse_env("INTEL_DATABASE_MAX_CONNECTIONS", 3_u32)?,
-    }))
+        check_rate_limit_per_minute: positive_or_default(
+            vars,
+            problems,
+            "INTEL_CHECK_RATE_LIMIT_PER_MINUTE",
+            600,
+        ),
+        database_max_connections: positive_or_default(
+            vars,
+            problems,
+            "INTEL_DATABASE_MAX_CONNECTIONS",
+            3,
+        ),
+    })
+}
+
+fn positive_or_default(
+    vars: Lookup<'_>,
+    problems: &mut Vec<ConfigProblem>,
+    variable: &'static str,
+    default: u32,
+) -> u32 {
+    match optional_env(vars, variable).map(|value| value.trim().parse::<u32>()) {
+        None => default,
+        Some(Ok(value)) if value > 0 => value,
+        Some(_) => {
+            problem(
+                problems,
+                variable,
+                &format!("is not a whole number greater than zero; using {default}"),
+            );
+            default
+        }
+    }
+}
+
+fn parse_event_retention(vars: Lookup<'_>, problems: &mut Vec<ConfigProblem>) -> Option<u32> {
+    match optional_env(vars, "EVENT_RETENTION_DAYS").map(|value| value.trim().parse::<u32>()) {
+        None => None,
+        Some(Ok(days)) if days > 0 => Some(days),
+        Some(_) => {
+            problem(
+                problems,
+                "EVENT_RETENTION_DAYS",
+                "is not a whole number of days greater than zero; event retention is off",
+            );
+            None
+        }
+    }
 }
 
 impl DestinationConfig {
@@ -454,20 +558,20 @@ fn validate_domains(destination_name: &str, field: &str, domains: &[String]) -> 
     Ok(())
 }
 
-fn required_env(key: &str) -> AppResult<String> {
-    env::var(key).map_err(|_| AppError::config(format!("missing required env var {key}")))
+fn required_env(vars: Lookup<'_>, key: &str) -> AppResult<String> {
+    vars(key).ok_or_else(|| AppError::config(format!("missing required env var {key}")))
 }
 
-fn optional_env(key: &str) -> Option<String> {
-    env::var(key).ok().filter(|value| !value.trim().is_empty())
+fn optional_env(vars: Lookup<'_>, key: &str) -> Option<String> {
+    vars(key).filter(|value| !value.trim().is_empty())
 }
 
-fn parse_env<T>(key: &str, default: T) -> AppResult<T>
+fn parse_env<T>(vars: Lookup<'_>, key: &str, default: T) -> AppResult<T>
 where
     T: std::str::FromStr,
     T::Err: std::fmt::Display,
 {
-    match optional_env(key) {
+    match optional_env(vars, key) {
         Some(value) => value
             .parse::<T>()
             .map_err(|error| AppError::config(format!("invalid {key}: {error}"))),
@@ -475,22 +579,22 @@ where
     }
 }
 
-fn parse_bind_addr() -> AppResult<SocketAddr> {
-    if let Some(bind) = optional_env("SERVER_BIND") {
+fn parse_bind_addr(vars: Lookup<'_>) -> AppResult<SocketAddr> {
+    if let Some(bind) = optional_env(vars, "SERVER_BIND") {
         return bind
             .parse::<SocketAddr>()
             .map_err(|error| AppError::config(format!("invalid SERVER_BIND: {error}")));
     }
 
-    let port = optional_env("PORT").unwrap_or_else(|| "3000".to_string());
+    let port = optional_env(vars, "PORT").unwrap_or_else(|| "3000".to_string());
     format!("0.0.0.0:{port}")
         .parse::<SocketAddr>()
         .map_err(|error| AppError::config(format!("invalid PORT: {error}")))
 }
 
-fn parse_destinations() -> AppResult<Vec<DestinationConfig>> {
-    let raw = optional_env("DESTINATIONS_JSON")
-        .or_else(|| optional_env("ROUTES_JSON"))
+fn parse_destinations(vars: Lookup<'_>) -> AppResult<Vec<DestinationConfig>> {
+    let raw = optional_env(vars, "DESTINATIONS_JSON")
+        .or_else(|| optional_env(vars, "ROUTES_JSON"))
         .ok_or_else(|| AppError::config("missing DESTINATIONS_JSON"))?;
 
     serde_json::from_str::<Vec<DestinationConfig>>(&raw)
