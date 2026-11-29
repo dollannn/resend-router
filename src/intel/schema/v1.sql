@@ -1,6 +1,7 @@
 -- Intelligence schema, step 1. Applied by src/intel/schema.rs only when intelligence is
--- enabled, under an advisory lock, and recorded in intel_schema_version. Idempotent.
-
+-- enabled, in one transaction under an advisory lock, and recorded in intel_schema_version.
+-- Idempotent. Recipient addresses are never stored in clear: recipient_hash / address_hash is
+-- hex HMAC-SHA256 of the normalised address under INTEL_HASH_KEY. Domains are stored in clear.
 
 -- One row per verified webhook that carries a signal (sent, delivered, bounced, complained,
 -- suppressed), deduplicated on svix-id. recipient_domain / recipient_hash are set only when the
@@ -23,8 +24,10 @@ CREATE TABLE IF NOT EXISTS intel_facts (
     origin text NOT NULL CHECK (origin IN ('webhook', 'backfill'))
 );
 
+-- 24-hour health numbers and fact retention.
 CREATE INDEX IF NOT EXISTS intel_facts_occurred_idx ON intel_facts (occurred_at);
 
+-- Deleted after 395 days without an event.
 CREATE TABLE IF NOT EXISTS intel_addresses (
     address_hash text PRIMARY KEY,
     domain text NOT NULL,
@@ -32,21 +35,27 @@ CREATE TABLE IF NOT EXISTS intel_addresses (
     hard_bounces bigint NOT NULL DEFAULT 0 CHECK (hard_bounces >= 0),
     soft_bounces bigint NOT NULL DEFAULT 0 CHECK (soft_bounces >= 0),
     complaints bigint NOT NULL DEFAULT 0 CHECK (complaints >= 0),
+    suppressions bigint NOT NULL DEFAULT 0 CHECK (suppressions >= 0),
     first_seen_at timestamptz NOT NULL,
     last_event_at timestamptz NOT NULL,
     last_delivered_at timestamptz,
     last_hard_bounce_at timestamptz,
     last_complaint_at timestamptz,
+    last_suppressed_at timestamptz,
     state text NOT NULL DEFAULT 'ok' CHECK (state IN ('ok', 'bounced', 'complained')),
     updated_at timestamptz NOT NULL
 );
 
-CREATE INDEX IF NOT EXISTS intel_addresses_domain_idx ON intel_addresses (domain);
+-- The learning rule: distinct addresses of a domain hard-bounced within 30 days.
+CREATE INDEX IF NOT EXISTS intel_addresses_domain_bounce_idx ON intel_addresses (domain, last_hard_bounce_at);
+-- Address retention.
+CREATE INDEX IF NOT EXISTS intel_addresses_last_event_idx ON intel_addresses (last_event_at);
 
+-- Counters per recipient domain, and the learned state (ok, suspect, blocked) last settled by
+-- the learning rule. Lists and manual entries are applied when reading, not stored here.
 CREATE TABLE IF NOT EXISTS intel_domains (
     domain text PRIMARY KEY,
     addresses bigint NOT NULL DEFAULT 0 CHECK (addresses >= 0),
-    hard_bounced_addresses bigint NOT NULL DEFAULT 0 CHECK (hard_bounced_addresses >= 0),
     delivered bigint NOT NULL DEFAULT 0 CHECK (delivered >= 0),
     hard_bounces bigint NOT NULL DEFAULT 0 CHECK (hard_bounces >= 0),
     soft_bounces bigint NOT NULL DEFAULT 0 CHECK (soft_bounces >= 0),
@@ -54,10 +63,13 @@ CREATE TABLE IF NOT EXISTS intel_domains (
     first_seen_at timestamptz NOT NULL,
     last_event_at timestamptz NOT NULL,
     last_hard_bounce_at timestamptz,
-    state text NOT NULL DEFAULT 'ok' CHECK (state IN ('ok', 'suspect', 'blocked')),
-    state_source text NOT NULL DEFAULT 'learned' CHECK (state_source IN ('learned', 'list', 'manual')),
+    learned_state text NOT NULL DEFAULT 'ok' CHECK (learned_state IN ('ok', 'suspect', 'blocked')),
+    learned_changed_at timestamptz,
     updated_at timestamptz NOT NULL
 );
+
+-- Domains with a learned state, for the periodic refresh and the health listing.
+CREATE INDEX IF NOT EXISTS intel_domains_learned_idx ON intel_domains (learned_state) WHERE learned_state <> 'ok';
 
 -- Written by hand (see README). Overrides the bundled lists and learning.
 CREATE TABLE IF NOT EXISTS intel_manual_domains (
@@ -78,11 +90,12 @@ CREATE TABLE IF NOT EXISTS intel_sender_daily (
     PRIMARY KEY (sender_domain, day)
 );
 
+-- The 7-day health window.
 CREATE INDEX IF NOT EXISTS intel_sender_daily_day_idx ON intel_sender_daily (day);
 
--- Cache of successful mail-record lookups, refreshed after a day.
 -- Cache of mail-record facts. A NULL boolean is an unknown fact; mx_known / spf_known false
--- mean that query failed. At most 5 MX names and 512 characters of SPF are kept.
+-- mean that query failed. At most 5 MX names and 512 characters of SPF are kept. Deleted 30
+-- days after the last read or refresh.
 CREATE TABLE IF NOT EXISTS intel_domain_dns (
     domain text PRIMARY KEY,
     checked_at timestamptz NOT NULL,
@@ -122,13 +135,3 @@ CREATE TABLE IF NOT EXISTS intel_backfill (
     events_scanned bigint NOT NULL,
     facts_recorded bigint NOT NULL
 );
-
-
-ALTER TABLE intel_addresses
-    ADD COLUMN IF NOT EXISTS suppressions bigint NOT NULL DEFAULT 0 CHECK (suppressions >= 0),
-    ADD COLUMN IF NOT EXISTS last_suppressed_at timestamptz;
-
-
-
-CREATE INDEX IF NOT EXISTS intel_addresses_last_event_idx ON intel_addresses (last_event_at);
-

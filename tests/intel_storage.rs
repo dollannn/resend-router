@@ -189,9 +189,10 @@ async fn backfill_records_existing_events_once() {
         BackfillResult::AlreadyDone
     );
 
+    // Three bounced addresses, ordinary mail records: suspect, not blocked.
     let body = app.check("new@old-bounces.example", "signup").await;
-    assert_eq!(body["verdict"], "refuse");
-    assert_eq!(common::reasons(&body), vec!["domain_blocked"]);
+    assert_eq!(body["verdict"], "risky");
+    assert_eq!(common::reasons(&body), vec!["domain_suspect"]);
     assert_eq!(
         app.db
             .count("SELECT count(*) FROM intel_facts WHERE origin = 'backfill'")

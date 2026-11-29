@@ -4,13 +4,16 @@
 
 use super::{
     address::{AddressHasher, parse_recipient},
-    dns::{MAX_MX_HOSTS_STORED, MAX_SPF_STORED, MailRecords},
+    dns::{MAX_MX_HOSTS_STORED, MAX_SPF_STORED, MailRecords, assess, cache_ttl},
     event::{IntelEvent, Signal, warn_unknown_bounce_type},
-    learning::{AddressRecord, AddressState, DomainRecord, ManualAction, effective_domain_state},
+    learning::{
+        AddressRecord, AddressState, DomainRecord, DomainState, LEARNING_WINDOW_DAYS,
+        LearningInput, ManualAction, learn,
+    },
     lists::lists,
 };
 use crate::error::AppResult;
-use sqlx::{FromRow, PgPool, Postgres, Transaction};
+use sqlx::{FromRow, PgConnection, PgPool, Postgres, Transaction};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -124,17 +127,12 @@ pub async fn record_event(
     }
 
     if let (Some(hash), Some(domain)) = (&recipient_hash, &recipient_domain) {
-        let (new_address, first_hard_bounce) =
-            update_address(&mut transaction, hash, domain, signal, at).await?;
-        update_domain(
-            &mut transaction,
-            domain,
-            signal,
-            at,
-            new_address,
-            first_hard_bounce,
-        )
-        .await?;
+        let new_address = update_address(&mut transaction, hash, domain, signal, at).await?;
+        update_domain(&mut transaction, domain, signal, at, new_address).await?;
+        // No DNS lookup here: the shape comes from the cache, if it is fresh.
+        let now = OffsetDateTime::now_utc();
+        let throwaway = fresh_throwaway_shape(&mut transaction, domain, now).await?;
+        refresh_learned_state(&mut transaction, domain, now, throwaway).await?;
     }
 
     if let Some(sender_domain) = &event.sender_domain {
@@ -184,14 +182,14 @@ const ADDRESS_COLUMNS: &str = "delivered, hard_bounces, soft_bounces, complaints
      last_event_at, last_delivered_at, last_hard_bounce_at, last_complaint_at, suppressions, \
      last_suppressed_at, state";
 
-/// Returns (address row was created, this was the address's first hard bounce).
+/// Returns whether the address row was created.
 async fn update_address(
     transaction: &mut Transaction<'_, Postgres>,
     hash: &str,
     domain: &str,
     signal: Signal,
     at: OffsetDateTime,
-) -> AppResult<(bool, bool)> {
+) -> AppResult<bool> {
     let created = sqlx::query(
         r#"
         INSERT INTO intel_addresses (address_hash, domain, first_seen_at, last_event_at, updated_at)
@@ -215,7 +213,7 @@ async fn update_address(
     .await?;
 
     let mut record = AddressRecord::from(row);
-    let first_hard_bounce = record.apply(signal, at);
+    record.apply(signal, at);
 
     sqlx::query(
         r#"
@@ -253,13 +251,12 @@ async fn update_address(
     .execute(&mut **transaction)
     .await?;
 
-    Ok((created, first_hard_bounce))
+    Ok(created)
 }
 
 #[derive(Debug, FromRow)]
 struct DomainRow {
     addresses: i64,
-    hard_bounced_addresses: i64,
     delivered: i64,
     hard_bounces: i64,
     soft_bounces: i64,
@@ -273,7 +270,6 @@ impl From<DomainRow> for DomainRecord {
     fn from(row: DomainRow) -> Self {
         DomainRecord {
             addresses: row.addresses,
-            hard_bounced_addresses: row.hard_bounced_addresses,
             delivered: row.delivered,
             hard_bounces: row.hard_bounces,
             soft_bounces: row.soft_bounces,
@@ -285,8 +281,8 @@ impl From<DomainRow> for DomainRecord {
     }
 }
 
-const DOMAIN_COLUMNS: &str = "addresses, hard_bounced_addresses, delivered, hard_bounces, \
-     soft_bounces, complaints, first_seen_at, last_event_at, last_hard_bounce_at";
+const DOMAIN_COLUMNS: &str = "addresses, delivered, hard_bounces, soft_bounces, complaints, \
+     first_seen_at, last_event_at, last_hard_bounce_at";
 
 async fn update_domain(
     transaction: &mut Transaction<'_, Postgres>,
@@ -294,7 +290,6 @@ async fn update_domain(
     signal: Signal,
     at: OffsetDateTime,
     new_address: bool,
-    first_hard_bounce: bool,
 ) -> AppResult<()> {
     sqlx::query(
         r#"
@@ -315,34 +310,27 @@ async fn update_domain(
     .fetch_one(&mut **transaction)
     .await?;
 
-    let manual = manual_action(&mut **transaction, domain).await?;
     let mut record = DomainRecord::from(row);
-    record.apply(signal, at, new_address, first_hard_bounce);
-    let learned = record.learned_state(lists().is_provider(domain));
-    let (state, source) = effective_domain_state(manual, lists().is_disposable(domain), learned);
+    record.apply(signal, at, new_address);
 
     sqlx::query(
         r#"
         UPDATE intel_domains
         SET
             addresses = $2,
-            hard_bounced_addresses = $3,
-            delivered = $4,
-            hard_bounces = $5,
-            soft_bounces = $6,
-            complaints = $7,
-            first_seen_at = $8,
-            last_event_at = $9,
-            last_hard_bounce_at = $10,
-            state = $11,
-            state_source = $12,
+            delivered = $3,
+            hard_bounces = $4,
+            soft_bounces = $5,
+            complaints = $6,
+            first_seen_at = $7,
+            last_event_at = $8,
+            last_hard_bounce_at = $9,
             updated_at = now()
         WHERE domain = $1
         "#,
     )
     .bind(domain)
     .bind(record.addresses)
-    .bind(record.hard_bounced_addresses)
     .bind(record.delivered)
     .bind(record.hard_bounces)
     .bind(record.soft_bounces)
@@ -350,12 +338,116 @@ async fn update_domain(
     .bind(record.first_seen_at)
     .bind(record.last_event_at)
     .bind(record.last_hard_bounce_at)
-    .bind(state.as_str())
-    .bind(source.as_str())
     .execute(&mut **transaction)
     .await?;
 
     Ok(())
+}
+
+/// Distinct addresses of `domain` whose last hard bounce is within the learning window.
+async fn recent_hard_bounced_addresses(
+    connection: &mut PgConnection,
+    domain: &str,
+    now: OffsetDateTime,
+) -> AppResult<i64> {
+    Ok(sqlx::query_scalar::<_, i64>(
+        "SELECT count(*) FROM intel_addresses WHERE domain = $1 AND last_hard_bounce_at > $2",
+    )
+    .bind(domain)
+    .bind(now - time::Duration::days(LEARNING_WINDOW_DAYS))
+    .fetch_one(&mut *connection)
+    .await?)
+}
+
+/// Whether a fresh cached lookup shows the throwaway shape; `None` without a fresh lookup.
+pub async fn fresh_throwaway_shape(
+    connection: &mut PgConnection,
+    domain: &str,
+    now: OffsetDateTime,
+) -> AppResult<Option<bool>> {
+    let cached = load_dns(&mut *connection, domain).await?;
+    Ok(cached
+        .filter(|cached| now - cached.checked_at < cache_ttl(domain, &cached.records))
+        .and_then(|cached| assess(domain, &cached.records).throwaway))
+}
+
+/// Applies the learning rule to `domain` and stores the result when it is settled and
+/// different, logging the change at `warn`. Returns the state the verdict uses.
+pub async fn refresh_learned_state(
+    connection: &mut PgConnection,
+    domain: &str,
+    now: OffsetDateTime,
+    throwaway: Option<bool>,
+) -> AppResult<DomainState> {
+    let Some((delivered, stored)) = sqlx::query_as::<_, (i64, String)>(
+        "SELECT delivered, learned_state FROM intel_domains WHERE domain = $1",
+    )
+    .bind(domain)
+    .fetch_optional(&mut *connection)
+    .await?
+    else {
+        return Ok(DomainState::Ok);
+    };
+
+    let recent = recent_hard_bounced_addresses(&mut *connection, domain, now).await?;
+    let learned = learn(LearningInput {
+        recent_hard_bounced_addresses: recent,
+        delivered_ever: delivered > 0,
+        provider: lists().is_provider(domain),
+        throwaway,
+    });
+    let stored = DomainState::parse(&stored);
+
+    if let Some(settled) = learned.settled
+        && settled != stored
+    {
+        let changed = sqlx::query(
+            r#"
+            UPDATE intel_domains
+            SET learned_state = $2, learned_changed_at = $3, updated_at = now()
+            WHERE domain = $1 AND learned_state = $4
+            "#,
+        )
+        .bind(domain)
+        .bind(settled.as_str())
+        .bind(now)
+        .bind(stored.as_str())
+        .execute(&mut *connection)
+        .await?
+        .rows_affected();
+
+        if changed > 0 {
+            tracing::warn!(
+                domain,
+                from = stored.as_str(),
+                to = settled.as_str(),
+                recent_hard_bounced_addresses = recent,
+                delivered,
+                throwaway_shape = ?throwaway,
+                window_days = LEARNING_WINDOW_DAYS,
+                "learned domain state changed"
+            );
+        }
+    }
+
+    Ok(learned.state)
+}
+
+/// Re-applies the learning rule to every domain with a learned state other than `ok`, so
+/// states end when their bounces leave the window. Returns how many were looked at.
+pub async fn refresh_learned_domains(pool: &PgPool, now: OffsetDateTime) -> AppResult<usize> {
+    let domains = sqlx::query_scalar::<_, String>(
+        "SELECT domain FROM intel_domains WHERE learned_state <> 'ok' ORDER BY domain LIMIT 1000",
+    )
+    .fetch_all(pool)
+    .await?;
+
+    let mut connection = pool.acquire().await?;
+    for domain in &domains {
+        let throwaway = fresh_throwaway_shape(&mut connection, domain, now).await?;
+        refresh_learned_state(&mut connection, domain, now, throwaway).await?;
+    }
+    Ok(domains.len())
 }
 
 async fn update_sender_day(
@@ -472,7 +564,18 @@ pub async fn load_evidence(
 
     let manual = manual_action(&mut *connection, domain).await?;
 
-    let dns = sqlx::query_as::<_, DnsRow>(
+    let dns = load_dns(&mut connection, domain).await?;
+
+    Ok(StoredEvidence {
+        address,
+        domain: domain_record,
+        manual,
+        dns,
+    })
+}
+
+async fn load_dns(connection: &mut PgConnection, domain: &str) -> AppResult<Option<CachedDns>> {
+    Ok(sqlx::query_as::<_, DnsRow>(
         r#"
         SELECT checked_at, last_read_at, domain_exists, mx_known, mx_hosts, mx_count, null_mx,
                mx_resolves, has_address, spf_known, spf
@@ -495,14 +598,7 @@ pub async fn load_evidence(
             has_address: row.has_address,
             spf: row.spf_known.then_some(row.spf),
         },
-    });
-
-    Ok(StoredEvidence {
-        address,
-        domain: domain_record,
-        manual,
-        dns,
-    })
+    }))
 }
 
 pub async fn save_dns(

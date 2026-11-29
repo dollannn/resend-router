@@ -3,7 +3,7 @@
 use super::{
     Intel,
     address::{parse_address, valid_domain_part},
-    dns::{DNS_TIME_LIMIT, MailRecords, assess},
+    dns::{DNS_TIME_LIMIT, assess, cache_ttl},
     learning::{AddressState, DomainState, ManualAction, effective_domain_state},
     lists::lists,
     store::{self, CachedDns},
@@ -18,10 +18,6 @@ use time::OffsetDateTime;
 pub const MAX_INPUT_ADDRESS_LEN: usize = 320;
 /// Limit for everything after authentication, so the call answers within 3 seconds.
 pub const CHECK_TIME_LIMIT: Duration = Duration::from_millis(2_700);
-/// A clean positive lookup (the domain receives mail, every fact known) is reused for a day...
-pub const DNS_CACHE_TTL: time::Duration = time::Duration::days(1);
-/// ...one that leads to a refusal (`domain_no_mail`) or holds an unknown fact, for 15 minutes.
-pub const DNS_SHORT_CACHE_TTL: time::Duration = time::Duration::minutes(15);
 /// A cache row's `last_read_at` is refreshed at most this often (pruning works in days).
 pub const DNS_READ_TOUCH_INTERVAL: time::Duration = time::Duration::days(1);
 
@@ -101,18 +97,28 @@ async fn evaluate(
 ) -> AppResult<CheckOutcome> {
     let stored = store::load_evidence(&intel.pool, hash, domain).await?;
     let listed = lists().is_disposable(domain);
-    let learned = stored
-        .domain
-        .as_ref()
-        .map(|record| record.learned_state(lists().is_provider(domain)))
-        .unwrap_or(DomainState::Ok);
-    let (state, _) = effective_domain_state(stored.manual, listed, learned);
 
+    // Nothing DNS shows can change a `system` verdict, so `system` never looks up; a fresh
+    // cached lookup is still used for the reasons.
     let (dns, dns_source) = if stored.manual == Some(ManualAction::Allow) {
         (DnsOutcome::Skipped, "skipped")
     } else {
-        resolve_dns(intel, domain, stored.dns).await
+        resolve_dns(intel, domain, stored.dns, purpose != Purpose::System).await
     };
+    let throwaway = match dns {
+        DnsOutcome::Known(assessment) => assessment.throwaway,
+        DnsOutcome::Skipped | DnsOutcome::Unknown => None,
+    };
+    let mut connection = intel.pool.acquire().await?;
+    let learned = store::refresh_learned_state(
+        &mut connection,
+        domain,
+        OffsetDateTime::now_utc(),
+        throwaway,
+    )
+    .await?;
+    drop(connection);
+    let (state, _) = effective_domain_state(stored.manual, listed, learned);
 
     let evidence = Evidence {
         address_bounced: stored
@@ -167,6 +173,7 @@ async fn resolve_dns(
     intel: &Intel,
     domain: &str,
     cached: Option<CachedDns>,
+    may_look_up: bool,
 ) -> (DnsOutcome, &'static str) {
     let now = OffsetDateTime::now_utc();
     if let Some(cached) = cached
@@ -178,6 +185,9 @@ async fn resolve_dns(
             tracing::warn!(%error, domain, "failed to mark cached mail records as read");
         }
         return (DnsOutcome::Known(assess(domain, &cached.records)), "cache");
+    }
+    if !may_look_up {
+        return (DnsOutcome::Skipped, "skipped");
     }
 
     match tokio::time::timeout(DNS_TIME_LIMIT, intel.dns.lookup(domain)).await {
@@ -202,10 +212,6 @@ async fn resolve_dns(
     }
 }
 
-/// The answer when the database or the time budget fails: everything that needs the
-/// database or DNS fails open (`domain_unknown`), but the in-memory throwaway list still
-/// applies, so a listed domain is refused for `signup` and `user_sent`. Manual entries cannot
-/// be read here, so a listed domain that was allowed by hand is refused too.
 fn invalid(purpose: Purpose, domain: String, listed: bool) -> CheckOutcome {
     let reasons = vec![Reason::AddressInvalid];
     CheckOutcome {
@@ -220,14 +226,10 @@ fn invalid(purpose: Purpose, domain: String, listed: bool) -> CheckOutcome {
     }
 }
 
-pub fn cache_ttl(domain: &str, records: &MailRecords) -> time::Duration {
-    if assess(domain, records).receives == Some(true) && !records.has_unknown() {
-        DNS_CACHE_TTL
-    } else {
-        DNS_SHORT_CACHE_TTL
-    }
-}
-
+/// The answer when the database or the time budget fails: everything that needs the
+/// database or DNS fails open (`domain_unknown`), but the in-memory throwaway list still
+/// applies, so a listed domain is refused for `signup` and `user_sent`. Manual entries cannot
+/// be read here, so a listed domain that was allowed by hand is refused too.
 fn fallback(domain: String, purpose: Purpose, why: &'static str) -> CheckOutcome {
     let listed = lists().is_disposable(&domain);
     let mut reasons = vec![Reason::DomainUnknown];

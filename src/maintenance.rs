@@ -7,7 +7,7 @@ use crate::{
     intel::{
         Intel,
         backfill::{self, BackfillResult},
-        health, prune,
+        health, prune, store,
     },
     retention,
 };
@@ -61,6 +61,13 @@ pub async fn run(
             {
                 Ok(raised) => tracing::debug!(raised, "sending health check finished"),
                 Err(error) => tracing::error!(%error, "sending health check failed"),
+            }
+
+            // Learned states end when their bounces leave the window.
+            if let Err(error) =
+                store::refresh_learned_domains(&intel.pool, OffsetDateTime::now_utc()).await
+            {
+                tracing::error!(%error, "refreshing learned domain states failed");
             }
 
             if backfilled && last_intel_prune.is_none_or(|at| at.elapsed() >= RETENTION_INTERVAL) {

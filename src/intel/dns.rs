@@ -30,6 +30,19 @@ pub const MAX_MX_HOSTS_RESOLVED: usize = 5;
 pub const MAX_MX_HOSTS_STORED: usize = 5;
 /// At most this many characters of SPF text are kept per domain.
 pub const MAX_SPF_STORED: usize = 512;
+/// A clean positive lookup (the domain receives mail, every fact known) is reused for a day...
+pub const DNS_CACHE_TTL: time::Duration = time::Duration::days(1);
+/// ...one that leads to a refusal (`domain_no_mail`) or holds an unknown fact, for 15 minutes.
+pub const DNS_SHORT_CACHE_TTL: time::Duration = time::Duration::minutes(15);
+
+/// How long a lookup result may be reused.
+pub fn cache_ttl(domain: &str, records: &MailRecords) -> time::Duration {
+    if assess(domain, records).receives == Some(true) && !records.has_unknown() {
+        DNS_CACHE_TTL
+    } else {
+        DNS_SHORT_CACHE_TTL
+    }
+}
 
 /// The facts about a domain's mail records. `None` is "unknown".
 #[derive(Debug, Clone, PartialEq, Eq)]

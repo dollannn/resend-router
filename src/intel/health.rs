@@ -3,7 +3,7 @@
 //! Rates use `sends = max(sent, delivered + hard_bounces)` as denominator, so they stay
 //! meaningful if the Resend webhook is not subscribed to `email.sent`.
 
-use super::Intel;
+use super::{Intel, learning::LEARNING_WINDOW_DAYS};
 use crate::{delivery::USER_AGENT, error::AppResult, signing::sign_delivery};
 use serde::Serialize;
 use sqlx::{FromRow, PgPool};
@@ -85,6 +85,42 @@ pub struct SendingHealth {
     pub generated_at: OffsetDateTime,
     pub thresholds: Thresholds,
     pub sender_domains: Vec<SenderHealth>,
+    /// Recipient domains whose learned state is `suspect` or `blocked`.
+    pub learned_domains: Vec<LearnedDomain>,
+}
+
+#[derive(Debug, Clone, Serialize, FromRow)]
+pub struct LearnedDomain {
+    pub domain: String,
+    pub state: String,
+    /// Distinct addresses hard-bounced within the learning window.
+    pub hard_bounced_addresses: i64,
+    pub delivered: i64,
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub changed_at: Option<OffsetDateTime>,
+}
+
+async fn learned_domains(pool: &PgPool, now: OffsetDateTime) -> AppResult<Vec<LearnedDomain>> {
+    Ok(sqlx::query_as::<_, LearnedDomain>(
+        r#"
+        SELECT
+            d.domain,
+            d.learned_state AS state,
+            (
+                SELECT count(*) FROM intel_addresses a
+                WHERE a.domain = d.domain AND a.last_hard_bounce_at > $1
+            ) AS hard_bounced_addresses,
+            d.delivered,
+            d.learned_changed_at AS changed_at
+        FROM intel_domains d
+        WHERE d.learned_state <> 'ok'
+        ORDER BY d.domain
+        LIMIT 1000
+        "#,
+    )
+    .bind(now - time::Duration::days(LEARNING_WINDOW_DAYS))
+    .fetch_all(pool)
+    .await?)
 }
 
 #[derive(Debug, FromRow)]
@@ -183,6 +219,7 @@ pub async fn sending_health(pool: &PgPool, now: OffsetDateTime) -> AppResult<Sen
         generated_at: now.replace_nanosecond(0).unwrap_or(now),
         thresholds: THRESHOLDS,
         sender_domains: domains.into_values().collect(),
+        learned_domains: learned_domains(pool, now).await?,
     })
 }
 

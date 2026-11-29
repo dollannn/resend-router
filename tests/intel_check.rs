@@ -140,10 +140,23 @@ async fn reason_domain_disposable() {
     app.cleanup().await;
 }
 
+async fn bounce(app: &TestApp, address: &str) {
+    app.send_event("email.bounced", SENDER, address, Some("Permanent"))
+        .await;
+}
+
+async fn learned_state(app: &TestApp, domain: &str) -> String {
+    sqlx::query_scalar::<_, String>("SELECT learned_state FROM intel_domains WHERE domain = $1")
+        .bind(domain)
+        .fetch_one(&app.db.pool)
+        .await
+        .unwrap()
+}
+
 #[tokio::test]
-async fn reason_domain_suspect_then_blocked_by_learning() {
+async fn reason_domain_suspect_by_learning_and_never_blocked_by_bounces_alone() {
     let app = app().await;
-    let domain = "learned.example";
+    let domain = "small-company.example";
 
     assert_verdict(
         &app.check(&format!("someone@{domain}"), "signup").await,
@@ -152,28 +165,15 @@ async fn reason_domain_suspect_then_blocked_by_learning() {
     );
 
     // The same address twice is one address.
-    for _ in 0..2 {
-        app.send_event(
-            "email.bounced",
-            SENDER,
-            &format!("a@{domain}"),
-            Some("Permanent"),
-        )
-        .await;
-    }
+    bounce(&app, &format!("a@{domain}")).await;
+    bounce(&app, &format!("a@{domain}")).await;
     assert_verdict(
         &app.check(&format!("someone@{domain}"), "signup").await,
         "allow",
         &[],
     );
 
-    app.send_event(
-        "email.bounced",
-        SENDER,
-        &format!("b@{domain}"),
-        Some("Permanent"),
-    )
-    .await;
+    bounce(&app, &format!("b@{domain}")).await;
     let suspect = app.check(&format!("someone@{domain}"), "signup").await;
     assert_verdict(&suspect, "risky", &["domain_suspect"]);
     assert_eq!(suspect["domain"]["state"], "suspect");
@@ -183,35 +183,170 @@ async fn reason_domain_suspect_then_blocked_by_learning() {
         &["domain_suspect"],
     );
 
-    app.send_event(
-        "email.bounced",
-        SENDER,
-        &format!("c@{domain}"),
-        Some("Permanent"),
-    )
-    .await;
-    let blocked = app.check(&format!("someone@{domain}"), "signup").await;
-    assert_verdict(&blocked, "refuse", &["domain_blocked"]);
-    assert_eq!(blocked["domain"]["state"], "blocked");
-    assert_eq!(blocked["domain"]["hard_bounces"], 4);
-
-    let stored = sqlx::query_as::<_, (String, String, i64, i64)>(
-        "SELECT state, state_source, addresses, hard_bounced_addresses FROM intel_domains WHERE domain = $1",
-    )
-    .bind(domain)
-    .fetch_one(&app.db.pool)
-    .await
-    .unwrap();
-    assert_eq!(stored, ("blocked".to_string(), "learned".to_string(), 3, 3));
+    // Someone types made-up addresses at a real company's domain: still only suspect.
+    for local in ["c", "d", "e", "f"] {
+        bounce(&app, &format!("{local}@{domain}")).await;
+    }
+    let still = app.check(&format!("someone@{domain}"), "signup").await;
+    assert_verdict(&still, "risky", &["domain_suspect"]);
+    assert_eq!(still["domain"]["hard_bounces"], 7);
+    assert_eq!(learned_state(&app, domain).await, "suspect");
 
     // One delivery to any address of the domain undoes the learned state.
-    app.send_event("email.delivered", SENDER, &format!("d@{domain}"), None)
+    app.send_event("email.delivered", SENDER, &format!("g@{domain}"), None)
         .await;
     assert_verdict(
         &app.check(&format!("someone@{domain}"), "signup").await,
         "allow",
         &[],
     );
+    assert_eq!(learned_state(&app, domain).await, "ok");
+
+    app.cleanup().await;
+}
+
+#[tokio::test]
+async fn reason_domain_blocked_by_learning_needs_the_throwaway_shape() {
+    let app = app().await;
+    let domain = "fresh-throwaway-learned.example";
+    app.dns
+        .set(domain, StubAnswer::Records(throwaway_records(domain)));
+
+    assert_verdict(
+        &app.check(&format!("someone@{domain}"), "signup").await,
+        "risky",
+        &["domain_throwaway_pattern"],
+    );
+    for local in ["a", "b"] {
+        bounce(&app, &format!("{local}@{domain}")).await;
+    }
+    assert_verdict(
+        &app.check(&format!("someone@{domain}"), "signup").await,
+        "risky",
+        &["domain_suspect", "domain_throwaway_pattern"],
+    );
+
+    bounce(&app, &format!("c@{domain}")).await;
+    // Recorded with the cached shape: blocked before anyone checks again.
+    assert_eq!(learned_state(&app, domain).await, "blocked");
+    let blocked = app.check(&format!("someone@{domain}"), "signup").await;
+    assert_verdict(
+        &blocked,
+        "refuse",
+        &["domain_blocked", "domain_throwaway_pattern"],
+    );
+    assert_eq!(blocked["domain"]["state"], "blocked");
+
+    app.cleanup().await;
+}
+
+#[tokio::test]
+async fn an_unknown_shape_never_lets_learning_refuse() {
+    let app = app().await;
+    let domain = "shape-unknown-learned.example";
+    app.dns.set(
+        domain,
+        StubAnswer::Records(MailRecords {
+            has_address: None,
+            ..throwaway_records(domain)
+        }),
+    );
+    for local in ["a", "b", "c"] {
+        bounce(&app, &format!("{local}@{domain}")).await;
+    }
+
+    assert_verdict(
+        &app.check(&format!("someone@{domain}"), "signup").await,
+        "risky",
+        &["domain_suspect", "domain_unknown"],
+    );
+
+    app.cleanup().await;
+}
+
+#[tokio::test]
+async fn learned_states_end_when_the_bounces_leave_the_30_day_window() {
+    let app = app().await;
+    let domain = "decaying.example";
+    app.dns
+        .set(domain, StubAnswer::Records(throwaway_records(domain)));
+    app.check(&format!("someone@{domain}"), "signup").await;
+    for local in ["a", "b", "c"] {
+        bounce(&app, &format!("{local}@{domain}")).await;
+    }
+    assert_eq!(learned_state(&app, domain).await, "blocked");
+
+    let age = |local: &'static str, days: i32| {
+        let pool = app.db.pool.clone();
+        let hash = app.intel.as_ref().unwrap().hasher.hash(
+            &resend_router::intel::address::parse_address(&format!("{local}@{domain}")).unwrap(),
+        );
+        async move {
+            sqlx::query(
+                "UPDATE intel_addresses SET last_hard_bounce_at = now() - make_interval(days => $2) WHERE address_hash = $1",
+            )
+            .bind(hash)
+            .bind(days)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+    };
+
+    // One bounce leaves the window: two remain, so suspect. The periodic refresh notices
+    // without anyone checking.
+    age("a", 31).await;
+    let intel = app.intel.clone().unwrap();
+    resend_router::intel::store::refresh_learned_domains(
+        &intel.pool,
+        time::OffsetDateTime::now_utc(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(learned_state(&app, domain).await, "suspect");
+
+    // All three leave it: the learned state ends.
+    age("b", 31).await;
+    age("c", 40).await;
+    resend_router::intel::store::refresh_learned_domains(
+        &intel.pool,
+        time::OffsetDateTime::now_utc(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(learned_state(&app, domain).await, "ok");
+    assert_verdict(
+        &app.check(&format!("someone@{domain}"), "signup").await,
+        "risky",
+        &["domain_throwaway_pattern"],
+    );
+
+    app.cleanup().await;
+}
+
+#[tokio::test]
+async fn learned_domains_are_listed_in_sending_health() {
+    let app = app().await;
+    for local in ["a", "b"] {
+        bounce(&app, &format!("{local}@listed-in-health.example")).await;
+    }
+
+    let response = app
+        .http
+        .get(format!("{}/v1/health/sending", app.base_url))
+        .bearer_auth(CLIENT_TOKEN)
+        .send()
+        .await
+        .unwrap();
+    let body: Value = serde_json::from_str(&response.text().await.unwrap()).unwrap();
+    let learned = body["learned_domains"].as_array().unwrap();
+
+    assert_eq!(learned.len(), 1, "{body}");
+    assert_eq!(learned[0]["domain"], "listed-in-health.example");
+    assert_eq!(learned[0]["state"], "suspect");
+    assert_eq!(learned[0]["hard_bounced_addresses"], 2);
+    assert_eq!(learned[0]["delivered"], 0);
+    assert!(learned[0]["changed_at"].as_str().unwrap().ends_with('Z'));
 
     app.cleanup().await;
 }
