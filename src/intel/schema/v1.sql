@@ -1,8 +1,6 @@
--- Email intelligence. Additive only: new tables, no change to the routing tables, so the
--- previous version keeps serving while this runs. Idempotent (IF NOT EXISTS) so it can run
--- again after a rollback removed its _sqlx_migrations row. Recipient addresses are never stored in
--- clear: `recipient_hash` / `address_hash` is hex HMAC-SHA256 of the normalised address
--- under INTEL_HASH_KEY. Domains are stored in clear.
+-- Intelligence schema, step 1. Applied by src/intel/schema.rs only when intelligence is
+-- enabled, under an advisory lock, and recorded in intel_schema_version. Idempotent.
+
 
 -- One row per recipient of every verified webhook (normally one recipient per event).
 CREATE TABLE IF NOT EXISTS intel_facts (
@@ -120,3 +118,19 @@ CREATE TABLE IF NOT EXISTS intel_backfill (
     events_scanned bigint NOT NULL,
     facts_recorded bigint NOT NULL
 );
+
+
+ALTER TABLE intel_addresses
+    ADD COLUMN IF NOT EXISTS suppressions bigint NOT NULL DEFAULT 0 CHECK (suppressions >= 0),
+    ADD COLUMN IF NOT EXISTS last_suppressed_at timestamptz;
+
+ALTER TABLE intel_facts DROP CONSTRAINT IF EXISTS intel_facts_signal_check;
+ALTER TABLE intel_facts ADD CONSTRAINT intel_facts_signal_check CHECK (
+    signal IN ('sent', 'delivered', 'hard_bounce', 'soft_bounce', 'complaint', 'suppressed', 'seen')
+);
+
+
+CREATE INDEX IF NOT EXISTS intel_addresses_last_event_idx ON intel_addresses (last_event_at);
+
+ALTER TABLE intel_domain_dns
+    ADD COLUMN IF NOT EXISTS last_read_at timestamptz NOT NULL DEFAULT now();

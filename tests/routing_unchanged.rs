@@ -256,11 +256,21 @@ async fn without_intel_configuration_nothing_new_happens() {
     );
 
     assert_eq!(app.post_webhook("msg_off", &body).await.as_u16(), 202);
-    assert_eq!(app.db.count("SELECT count(*) FROM intel_facts").await, 0);
+    // Not even the intelligence tables exist: the database is as the routing migrations left it.
     assert_eq!(
-        app.db.count("SELECT count(*) FROM intel_addresses").await,
+        app.db
+            .count(
+                "SELECT count(*) FROM information_schema.tables WHERE table_schema = current_schema() AND table_name LIKE 'intel%'"
+            )
+            .await,
         0
     );
+    let migrations =
+        sqlx::query_scalar::<_, i64>("SELECT version FROM _sqlx_migrations ORDER BY version")
+            .fetch_all(&app.db.pool)
+            .await
+            .unwrap();
+    assert_eq!(migrations, [1]);
 
     let (status, _) = app
         .check_with_token(

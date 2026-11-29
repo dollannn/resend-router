@@ -1,15 +1,17 @@
 use resend_router::{
     config::Config,
-    db::{Db, migrator},
+    db::Db,
     delivery,
     error::{AppError, AppResult},
-    intel::{Intel, dns::HickoryMailDns, lists::lists},
+    intel::{Intel, dns::HickoryMailDns, lists::lists, schema},
     maintenance, web,
 };
 use sqlx::postgres::PgPoolOptions;
 use std::{sync::Arc, time::Duration};
 use tokio::{net::TcpListener, sync::watch};
 use tracing_subscriber::EnvFilter;
+
+static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
 
 /// The intelligence pool gives up quickly rather than queueing behind a busy database.
 const INTEL_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -23,14 +25,14 @@ async fn main() -> AppResult<()> {
         .max_connections(config.database_max_connections)
         .connect(&config.database_url)
         .await?;
-    migrator().run(&pool).await?;
+    MIGRATOR.run(&pool).await?;
 
     let db = Db::new(pool);
     let client = reqwest::Client::builder()
         .timeout(config.delivery_timeout())
         .redirect(reqwest::redirect::Policy::none())
         .build()?;
-    let intel = build_intel(&config)?;
+    let intel = build_intel(&config).await?;
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let mut worker_handles = Vec::with_capacity(config.delivery_worker_count + 1);
 
@@ -79,7 +81,7 @@ async fn main() -> AppResult<()> {
     Ok(())
 }
 
-fn build_intel(config: &Config) -> AppResult<Option<Arc<Intel>>> {
+async fn build_intel(config: &Config) -> AppResult<Option<Arc<Intel>>> {
     let Some(intel_config) = &config.intel else {
         tracing::info!("email intelligence disabled (INTEL_HASH_KEY not set)");
         return Ok(None);
@@ -89,6 +91,13 @@ fn build_intel(config: &Config) -> AppResult<Option<Arc<Intel>>> {
         .max_connections(intel_config.database_max_connections)
         .acquire_timeout(INTEL_ACQUIRE_TIMEOUT)
         .connect_lazy(&config.database_url)?;
+    match schema::apply(&pool).await {
+        Ok(version) => tracing::info!(version, "email intelligence schema ready"),
+        Err(error) => {
+            tracing::error!(%error, "cannot prepare the email intelligence schema; intelligence is off");
+            return Ok(None);
+        }
+    }
     let dns = HickoryMailDns::new()
         .map_err(|error| AppError::config(format!("cannot create DNS resolver: {error}")))?;
 

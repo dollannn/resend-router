@@ -14,6 +14,7 @@ pub mod http;
 pub mod learning;
 pub mod lists;
 pub mod prune;
+pub mod schema;
 pub mod store;
 pub mod verdict;
 

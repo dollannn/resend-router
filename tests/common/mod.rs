@@ -13,7 +13,7 @@ use base64::{Engine as _, engine::general_purpose};
 use hmac::{Hmac, Mac};
 use resend_router::{
     config::{Config, DestinationConfig, IntelClientConfig, IntelConfig},
-    db::{Db, migrator},
+    db::Db,
     intel::{
         Intel,
         dns::{DnsLookupError, LookupFuture, MailDns, MailRecords},
@@ -81,7 +81,7 @@ impl TestDb {
             .connect_with(options.clone())
             .await
             .unwrap();
-        migrator().run(&pool).await.unwrap();
+        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
 
         Self {
             pool,
@@ -89,6 +89,14 @@ impl TestDb {
             schema,
             url,
         }
+    }
+
+    /// Creates the intelligence tables, as the router does when intelligence is enabled.
+    pub async fn with_intel_schema(self) -> Self {
+        resend_router::intel::schema::apply(&self.pool)
+            .await
+            .unwrap();
+        self
     }
 
     pub async fn extra_pool(&self, max_connections: u32) -> PgPool {
@@ -275,7 +283,10 @@ impl Default for AppOptions {
 }
 
 pub async fn spawn_app(options: AppOptions) -> TestApp {
-    let db = TestDb::new().await;
+    let mut db = TestDb::new().await;
+    if options.intel {
+        db = db.with_intel_schema().await;
+    }
     let mut config = test_config(options.destinations, options.intel);
     if let (Some(custom), true) = (options.intel_config, options.intel) {
         config.intel = Some(custom);

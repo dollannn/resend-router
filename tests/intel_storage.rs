@@ -491,3 +491,39 @@ async fn intelligence_retention_prunes_old_facts_idle_addresses_and_idle_dns_row
 
     app.cleanup().await;
 }
+
+#[tokio::test]
+async fn intel_schema_is_applied_once_and_is_idempotent() {
+    let db = TestDb::new().await;
+
+    let first = resend_router::intel::schema::apply(&db.pool).await.unwrap();
+    let second = resend_router::intel::schema::apply(&db.pool).await.unwrap();
+    assert_eq!((first, second), (1, 1));
+    assert_eq!(
+        db.count("SELECT count(*) FROM intel_schema_version").await,
+        1
+    );
+
+    // Concurrent instances: the advisory lock serialises them.
+    let pool = db.pool.clone();
+    let (a, b) = tokio::join!(
+        resend_router::intel::schema::apply(&pool),
+        resend_router::intel::schema::apply(&pool)
+    );
+    assert_eq!((a.unwrap(), b.unwrap()), (1, 1));
+
+    // The sqlx migrator still knows only the routing migration.
+    assert_eq!(db.count("SELECT count(*) FROM _sqlx_migrations").await, 1);
+
+    // Idempotent even without its version row.
+    sqlx::query("DELETE FROM intel_schema_version")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        resend_router::intel::schema::apply(&db.pool).await.unwrap(),
+        1
+    );
+
+    db.cleanup().await;
+}

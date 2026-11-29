@@ -233,13 +233,11 @@ Domain rows, the daily sender numbers and alerts are kept.
 5. Configure your custom domain, e.g. `resend-router.example.com`.
 6. Point Resend webhooks at `https://<your-domain>/webhooks/resend`.
 
-Migrations are embedded and run on startup. They are additive, so a new version can migrate while the old one still serves. From the email-intelligence version on, the router also starts on a database that has migrations it does not know, so later rollbacks work.
+Migrations are embedded and run on startup. `migrations/` holds only the routing schema.
 
-Rolling back to a build from before email intelligence: such a build refuses to start (`VersionMissing`) while `_sqlx_migrations` lists the intelligence migrations (version 2 and later). Remove those rows first; the new tables and columns can stay, and the migrations run again harmlessly on the next roll forward (they are idempotent):
+The email-intelligence tables (`intel_*`) are not sqlx migrations. They are created by `src/intel/schema.rs`, only when `INTEL_HASH_KEY` is set: idempotent steps, applied in one transaction under an advisory lock, recorded in `intel_schema_version`. A deploy without the intelligence variables touches nothing in the database.
 
-```sql
-DELETE FROM _sqlx_migrations WHERE version >= 2;
-```
+Rolling back is redeploying the old version. Older builds know nothing of the `intel_*` tables and ignore them; they can stay, or be dropped by hand once intelligence is no longer wanted.
 
 ## Local development
 

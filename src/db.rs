@@ -34,14 +34,6 @@ pub enum EnqueueOutcome {
     Duplicate,
 }
 
-/// Embedded migrations. Migrations applied by a newer version are tolerated, so an older
-/// build can still start after a rollback.
-pub fn migrator() -> sqlx::migrate::Migrator {
-    let mut migrator = sqlx::migrate!("./migrations");
-    migrator.set_ignore_missing(true);
-    migrator
-}
-
 impl Db {
     pub fn new(pool: PgPool) -> Self {
         Self { pool }
