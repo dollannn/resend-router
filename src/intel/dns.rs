@@ -8,13 +8,13 @@
 
 use hickory_resolver::{
     TokioResolver,
-    config::{CLOUDFLARE, ResolveHosts, ResolverConfig},
+    config::{CLOUDFLARE, ConnectionConfig, NameServerConfig, ResolveHosts, ResolverConfig},
     net::{NetError, runtime::TokioRuntimeProvider},
     proto::rr::RData,
 };
 use std::{
     future::Future,
-    net::{Ipv4Addr, Ipv6Addr},
+    net::{Ipv4Addr, Ipv6Addr, SocketAddr},
     pin::Pin,
     time::Duration,
 };
@@ -23,17 +23,20 @@ use tokio::time::Instant;
 /// How long a check waits for a lookup. A lookup still running then goes on in the background
 /// (see `intel::lookup`) and its result is cached for the next check.
 pub const DNS_TIME_LIMIT: Duration = Duration::from_millis(900);
-/// Limit for a whole lookup of one domain, MX hosts included, wherever it runs.
-pub const LOOKUP_TIME_LIMIT: Duration = Duration::from_secs(2);
-/// Limit for each query of the first round (MX, A, AAAA and TXT, at the same time).
-pub const QUERY_TIME_LIMIT: Duration = Duration::from_millis(500);
-/// Limit for the address queries of one MX host. The first round plus the first host fit in
-/// `DNS_TIME_LIMIT`, so a domain whose resolver answers normally is judged in the check.
-pub const HOST_QUERY_TIME_LIMIT: Duration = Duration::from_millis(350);
-/// The resolver's own timeout per attempt, and how many times it retries: a lost packet is
-/// retried inside `QUERY_TIME_LIMIT`.
+/// Limit for a whole lookup of one domain, MX hosts included. A lookup runs in a task of its
+/// own, so it may outlive the check that started it.
+pub const LOOKUP_TIME_LIMIT: Duration = Duration::from_secs(3);
+/// Limit for each query of the first round (MX, A, AAAA and TXT, at the same time): long
+/// enough that a slow name server still answers in the background after the check gave up
+/// (the check itself waits only `DNS_TIME_LIMIT`).
+pub const QUERY_TIME_LIMIT: Duration = Duration::from_millis(1_500);
+/// Limit for the address queries of one MX host (within what is left of `LOOKUP_TIME_LIMIT`).
+pub const HOST_QUERY_TIME_LIMIT: Duration = Duration::from_millis(1_500);
+/// The resolver's own timeout per attempt, and how many times it retries. Short attempts with
+/// many retries: a lost packet costs 250 ms, so a resolver that answers normally is judged
+/// within the check, and the retries carry a slow one to `QUERY_TIME_LIMIT`.
 pub const RESOLVER_ATTEMPT_TIMEOUT: Duration = Duration::from_millis(250);
-pub const RESOLVER_RETRIES: usize = 1;
+pub const RESOLVER_RETRIES: usize = 5;
 /// Kept free at the end of `LOOKUP_TIME_LIMIT`; MX hosts not tried by then stay unknown.
 const LOOKUP_MARGIN: Duration = Duration::from_millis(150);
 /// At most this many MX hosts are resolved per domain: the first ones by preference.
@@ -392,7 +395,7 @@ fn txt_record(data: &RData) -> Option<String> {
 impl HickoryMailDns {
     /// Uses the system resolver configuration, or Cloudflare's resolvers when it cannot be read.
     pub fn new() -> Result<Self, NetError> {
-        let mut builder = match TokioResolver::builder_tokio() {
+        let builder = match TokioResolver::builder_tokio() {
             Ok(builder) => builder,
             Err(error) => {
                 tracing::warn!(%error, "could not read system DNS configuration; using public resolvers");
@@ -402,6 +405,27 @@ impl HickoryMailDns {
                 )
             }
         };
+        Self::with_builder(builder)
+    }
+
+    /// Uses one name server over UDP (tests use a local one).
+    pub fn with_name_server(address: SocketAddr) -> Result<Self, NetError> {
+        let mut connection = ConnectionConfig::udp();
+        connection.port = address.port();
+        let config = ResolverConfig::from_parts(
+            None,
+            vec![],
+            vec![NameServerConfig::new(address.ip(), true, vec![connection])],
+        );
+        Self::with_builder(TokioResolver::builder_with_config(
+            config,
+            TokioRuntimeProvider::default(),
+        ))
+    }
+
+    fn with_builder(
+        mut builder: hickory_resolver::ResolverBuilder<TokioRuntimeProvider>,
+    ) -> Result<Self, NetError> {
         let options = builder.options_mut();
         options.timeout = RESOLVER_ATTEMPT_TIMEOUT;
         options.attempts = RESOLVER_RETRIES;
@@ -538,18 +562,28 @@ mod tests {
 
     #[test]
     fn a_normal_lookup_fits_in_what_the_check_waits() {
-        // The first round, then the first MX host, with room to spare.
+        // A resolver that answers normally, even with one lost packet in the first round, is
+        // judged within the check: two attempts, then the first MX host's first attempt.
         assert!(
-            QUERY_TIME_LIMIT + HOST_QUERY_TIME_LIMIT + Duration::from_millis(50) <= DNS_TIME_LIMIT,
-            "first round {QUERY_TIME_LIMIT:?} + first host {HOST_QUERY_TIME_LIMIT:?} must fit in {DNS_TIME_LIMIT:?}"
-        );
-        // One retry of a lost packet fits in a query's limit.
-        assert!(
-            RESOLVER_ATTEMPT_TIMEOUT * (1 + RESOLVER_RETRIES as u32) <= QUERY_TIME_LIMIT,
-            "resolver attempts must fit in {QUERY_TIME_LIMIT:?}"
+            RESOLVER_ATTEMPT_TIMEOUT * 3 + Duration::from_millis(50) <= DNS_TIME_LIMIT,
+            "a lost packet ({RESOLVER_ATTEMPT_TIMEOUT:?}) and the first host must fit in {DNS_TIME_LIMIT:?}"
         );
         assert!(DNS_TIME_LIMIT <= Duration::from_millis(900));
-        assert!(LOOKUP_TIME_LIMIT >= DNS_TIME_LIMIT);
+    }
+
+    #[test]
+    fn a_slow_first_round_can_finish_in_the_background() {
+        // Round 6, S1: the retries carry a query to about 1.5 s, past what the check waits...
+        assert_eq!(
+            RESOLVER_ATTEMPT_TIMEOUT * (1 + RESOLVER_RETRIES as u32),
+            QUERY_TIME_LIMIT,
+            "the attempts fill the query's limit"
+        );
+        assert!(QUERY_TIME_LIMIT >= Duration::from_millis(1_500));
+        assert!(QUERY_TIME_LIMIT > DNS_TIME_LIMIT);
+        // ...and a whole lookup leaves room for MX hosts after it.
+        assert!(LOOKUP_TIME_LIMIT >= QUERY_TIME_LIMIT + Duration::from_secs(1));
+        assert!(HOST_QUERY_TIME_LIMIT >= Duration::from_secs(1));
     }
 
     const V4: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 1);

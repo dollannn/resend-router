@@ -154,6 +154,8 @@ pub enum StubAnswer {
 pub struct StubDns {
     answers: Mutex<HashMap<String, StubAnswer>>,
     pub lookups: AtomicUsize,
+    /// The domains looked up, in order.
+    pub calls: Mutex<Vec<String>>,
 }
 
 impl StubDns {
@@ -161,6 +163,7 @@ impl StubDns {
         Arc::new(Self {
             answers: Mutex::new(HashMap::new()),
             lookups: AtomicUsize::new(0),
+            calls: Mutex::new(Vec::new()),
         })
     }
 
@@ -179,6 +182,7 @@ impl StubDns {
 impl MailDns for StubDns {
     fn lookup<'a>(&'a self, domain: &'a str) -> LookupFuture<'a> {
         self.lookups.fetch_add(1, Ordering::SeqCst);
+        self.calls.lock().unwrap().push(domain.to_string());
         let answer = self
             .answers
             .lock()
@@ -310,6 +314,8 @@ pub struct AppOptions {
     pub intel_pool: Option<PgPool>,
     pub intel_config: Option<IntelConfig>,
     pub destination_secrets: DestinationSecrets,
+    /// Replaces the stub resolver (which then counts nothing).
+    pub dns: Option<Arc<dyn MailDns>>,
 }
 
 impl Default for AppOptions {
@@ -324,6 +330,7 @@ impl Default for AppOptions {
             intel_pool: None,
             intel_config: None,
             destination_secrets: DestinationSecrets::default(),
+            dns: None,
         }
     }
 }
@@ -359,7 +366,10 @@ pub async fn spawn_app(options: AppOptions) -> TestApp {
             Some(Arc::new(Intel::new(
                 intel_config,
                 pool,
-                dns.clone() as Arc<dyn MailDns>,
+                options
+                    .dns
+                    .clone()
+                    .unwrap_or_else(|| dns.clone() as Arc<dyn MailDns>),
             )))
         }
         None => None,

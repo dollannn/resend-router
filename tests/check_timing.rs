@@ -242,12 +242,58 @@ async fn at_most_32_lookups_run_at_once() {
     assert_eq!(intel.lookups.in_flight(), MAX_LOOKUPS_IN_FLIGHT);
     assert_eq!(app.dns.lookup_count(), MAX_LOOKUPS_IN_FLIGHT);
 
-    // A 33rd domain is answered at once, without a lookup.
+    // Round 6, S6: a 33rd domain waits for a slot within its DNS wait (no slot frees here),
+    // then answers domain_unknown; its lookup stays queued and runs when a slot frees.
     app.dns.set("one-too-many.example", StubAnswer::Hang);
     let (body, elapsed) = timed_check(&app, "x@one-too-many.example", "signup").await;
     assert_verdict(&body, "allow", &["domain_unknown"]);
-    assert!(elapsed < Duration::from_millis(300), "took {elapsed:?}");
-    assert_eq!(app.dns.lookup_count(), MAX_LOOKUPS_IN_FLIGHT);
+    assert!(
+        elapsed >= Duration::from_millis(850) && elapsed < PROMISE,
+        "waited for a slot within its DNS wait: {elapsed:?}"
+    );
+    assert_eq!(app.dns.lookup_count(), MAX_LOOKUPS_IN_FLIGHT, "not run yet");
+    assert_eq!(intel.lookups.pending(), MAX_LOOKUPS_IN_FLIGHT + 1, "queued");
+
+    app.cleanup().await;
+}
+
+/// Round 6, S6: a bulk invite of 100 addresses at one uncached domain makes one lookup, and
+/// every check gets its result.
+#[tokio::test]
+async fn checks_of_one_domain_share_one_lookup() {
+    let app = app().await;
+    let domain = "bulk-invite.example";
+    app.dns.set(
+        domain,
+        StubAnswer::Slow(Duration::from_millis(400), common::missing_domain_records()),
+    );
+
+    let mut checks = tokio::task::JoinSet::new();
+    for index in 0..100 {
+        let request = app
+            .http
+            .post(format!("{}/v1/check", app.base_url))
+            .header("content-type", "application/json")
+            .bearer_auth(CLIENT_TOKEN)
+            .body(
+                serde_json::to_vec(
+                    &json!({ "address": format!("invitee-{index}@{domain}"), "purpose": "user_sent" }),
+                )
+                .unwrap(),
+            );
+        checks.spawn(async move {
+            let started = Instant::now();
+            let response = request.send().await.unwrap();
+            let body = serde_json::from_slice::<Value>(&response.bytes().await.unwrap()).unwrap();
+            (body, started.elapsed())
+        });
+    }
+    while let Some(result) = checks.join_next().await {
+        let (body, elapsed) = result.unwrap();
+        assert_verdict(&body, "refuse", &["domain_no_mail"]);
+        assert!(elapsed < PROMISE, "answered in {elapsed:?}");
+    }
+    assert_eq!(app.dns.lookup_count(), 1, "one lookup for the whole invite");
 
     app.cleanup().await;
 }
@@ -284,11 +330,12 @@ async fn maintenance_looks_at_a_blocked_domain_whose_shape_is_no_longer_known() 
     assert_eq!(state(&app).await, "blocked");
 
     // Fresh cache: the refresh does not look up.
+    let (_running, shutdown) = tokio::sync::watch::channel(false);
     let refresh = || {
-        resend_router::intel::store::refresh_learned_domains(
-            &intel.pool,
-            intel.dns.as_ref(),
+        resend_router::intel::refresh::refresh_learned_domains(
+            &intel,
             time::OffsetDateTime::now_utc(),
+            &shutdown,
         )
     };
     refresh().await.unwrap();
@@ -305,6 +352,137 @@ async fn maintenance_looks_at_a_blocked_domain_whose_shape_is_no_longer_known() 
     refresh().await.unwrap();
     assert_eq!(app.dns.lookup_count(), 2);
     assert_eq!(state(&app).await, "suspect");
+
+    app.cleanup().await;
+}
+
+/// Round 6, S2: the learned-state write runs after the answer. A row lock held by another
+/// session (a forget, say) used to hold the check until its time limit, and the computed
+/// refusal became the fail-open allow.
+#[tokio::test]
+async fn a_slow_learned_state_write_does_not_turn_a_refusal_into_an_allow() {
+    let app = app().await;
+    let domain = "write-locked.example";
+    for local in ["a", "b", "c"] {
+        app.send_event(
+            "email.bounced",
+            SENDER,
+            &format!("{local}@{domain}"),
+            Some("Permanent"),
+        )
+        .await;
+    }
+    let state = || {
+        let pool = app.db.pool.clone();
+        async move {
+            sqlx::query_scalar::<_, String>(
+                "SELECT learned_state FROM intel_domains WHERE domain = $1",
+            )
+            .bind(domain)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        }
+    };
+    // Recorded without a known shape: suspect, and blocked as soon as the shape is known.
+    assert_eq!(state().await, "suspect");
+    app.dns
+        .set(domain, StubAnswer::Records(throwaway_records(domain)));
+
+    let mut holder = app.db.pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM intel_domains WHERE domain = $1 FOR UPDATE")
+        .bind(domain)
+        .execute(&mut *holder)
+        .await
+        .unwrap();
+    let (body, elapsed) = timed_check(&app, &format!("someone@{domain}"), "signup").await;
+    assert_verdict(
+        &body,
+        "refuse",
+        &["domain_blocked", "domain_throwaway_pattern"],
+    );
+    assert!(elapsed < Duration::from_millis(500), "took {elapsed:?}");
+    holder.rollback().await.unwrap();
+
+    // The write lands once the row is free.
+    let waiting = Instant::now();
+    while state().await != "blocked" {
+        assert!(waiting.elapsed() < Duration::from_secs(3), "never stored");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    app.cleanup().await;
+}
+
+/// Round 6, S8: the maintenance re-lookup takes the least recently tried first, remembers a
+/// failed try, keeps going past a failing domain, and stops on shutdown.
+#[tokio::test]
+async fn the_relookup_is_capped_fair_and_survives_failures() {
+    use resend_router::intel::refresh::{REFRESH_LOOKUPS_PER_RUN, refresh_learned_domains};
+    let app = app().await;
+    let intel = app.intel.clone().unwrap();
+    // 30 blocked domains, each with three recent hard-bounced addresses, none with a cached
+    // lookup; every lookup fails, and the first one panics.
+    sqlx::raw_sql(
+        r#"
+        INSERT INTO intel_domains (domain, addresses, hard_bounces, first_seen_at, last_event_at,
+                                   learned_state, updated_at)
+        SELECT format('blocked-%s.example', lpad(n::text, 2, '0')), 3, 3, now(), now(), 'blocked', now()
+        FROM generate_series(0, 29) n;
+        INSERT INTO intel_addresses (address_hash, domain, hard_bounces, first_seen_at, last_event_at,
+                                     last_hard_bounce_at, state, updated_at)
+        SELECT md5(n::text || '-' || a), format('blocked-%s.example', lpad(n::text, 2, '0')), 1,
+               now(), now(), now() - interval '1 day', 'bounced', now()
+        FROM generate_series(0, 29) n, generate_series(1, 3) a;
+        "#,
+    )
+    .execute(&app.db.pool)
+    .await
+    .unwrap();
+    let domain = |n: usize| format!("blocked-{n:02}.example");
+    for n in 0..30 {
+        app.dns.set(&domain(n), StubAnswer::Fail);
+    }
+    app.dns.set(&domain(0), StubAnswer::Panic);
+    let (stop, shutdown) = tokio::sync::watch::channel(false);
+    let now = time::OffsetDateTime::now_utc;
+
+    let first = refresh_learned_domains(&intel, now(), &shutdown)
+        .await
+        .unwrap();
+    assert_eq!(first.lookups, REFRESH_LOOKUPS_PER_RUN);
+    assert_eq!(
+        (first.domains, first.failures),
+        (30, 0),
+        "the panic did not stop the run"
+    );
+    let tried_first = app.dns.calls.lock().unwrap().clone();
+    assert_eq!(tried_first, (0..25).map(domain).collect::<Vec<_>>());
+
+    // The five never tried come first in the next run, even though every try failed.
+    let second = refresh_learned_domains(&intel, now(), &shutdown)
+        .await
+        .unwrap();
+    assert_eq!(second.lookups, REFRESH_LOOKUPS_PER_RUN);
+    let tried_second = app.dns.calls.lock().unwrap()[25..].to_vec();
+    assert_eq!(tried_second[..5], (25..30).map(domain).collect::<Vec<_>>());
+    assert_eq!(
+        app.db.count("SELECT count(*) FROM intel_dns_refresh").await,
+        30
+    );
+    // Still blocked: a failed lookup is no evidence.
+    assert_eq!(
+        app.db
+            .count("SELECT count(*) FROM intel_domains WHERE learned_state = 'blocked'")
+            .await,
+        30
+    );
+
+    stop.send(true).unwrap();
+    let stopped = refresh_learned_domains(&intel, now(), &shutdown)
+        .await
+        .unwrap();
+    assert_eq!((stopped.lookups, stopped.domains), (0, 0));
 
     app.cleanup().await;
 }

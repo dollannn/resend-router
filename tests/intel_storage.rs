@@ -565,7 +565,7 @@ async fn later_steps_only_add_tables_to_a_step_1_database() {
                 SELECT table_name || '.' || column_name || ':' || data_type
                 FROM information_schema.columns
                 WHERE table_schema = current_schema() AND table_name LIKE 'intel%'
-                  AND table_name NOT IN ('intel_forgotten_facts', 'intel_audit', 'intel_key_check')
+                  AND table_name NOT IN ('intel_forgotten_facts', 'intel_audit', 'intel_key_check', 'intel_dns_refresh')
                 ORDER BY 1
                 "#,
             )
@@ -593,7 +593,12 @@ async fn later_steps_only_add_tables_to_a_step_1_database() {
         3
     );
     assert_eq!(columns(&db).await, before, "no step 1 table changed");
-    for table in ["intel_forgotten_facts", "intel_audit", "intel_key_check"] {
+    for table in [
+        "intel_forgotten_facts",
+        "intel_audit",
+        "intel_key_check",
+        "intel_dns_refresh",
+    ] {
         assert_eq!(
             db.count(&format!(
                 "SELECT count(*) FROM information_schema.tables WHERE table_schema = current_schema() AND table_name = '{table}'"

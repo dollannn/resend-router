@@ -7,7 +7,7 @@ use crate::{
     intel::{
         Intel,
         backfill::{self, BackfillResult},
-        health, prune, store,
+        health, prune, refresh,
     },
     retention,
 };
@@ -71,12 +71,8 @@ pub async fn run(
 
             // Learned states end when their bounces leave the window, or when a blocked
             // domain's shape changes.
-            if let Err(error) = store::refresh_learned_domains(
-                &intel.pool,
-                intel.dns.as_ref(),
-                OffsetDateTime::now_utc(),
-            )
-            .await
+            if let Err(error) =
+                refresh::refresh_learned_domains(intel, OffsetDateTime::now_utc(), &shutdown).await
             {
                 tracing::error!(%error, "refreshing learned domain states failed");
             }

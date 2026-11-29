@@ -9,3 +9,10 @@ CREATE TABLE IF NOT EXISTS intel_key_check (
     check_value text NOT NULL CHECK (char_length(check_value) = 16),
     created_at timestamptz NOT NULL
 );
+
+-- When the maintenance task last tried to look up a blocked domain again (even if the lookup
+-- failed), so it takes the least recently tried first. Rows not tried for 30 days are deleted.
+CREATE TABLE IF NOT EXISTS intel_dns_refresh (
+    domain text PRIMARY KEY,
+    tried_at timestamptz NOT NULL
+);

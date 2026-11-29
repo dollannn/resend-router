@@ -4,14 +4,13 @@
 
 use super::{
     address::{AddressHasher, parse_recipient},
-    dns::{MAX_MX_HOSTS_STORED, MAX_SPF_STORED, MailDns, MailRecords, assess, cache_ttl},
+    dns::{MAX_MX_HOSTS_STORED, MAX_SPF_STORED, MailRecords, assess, cache_ttl},
     event::{IntelEvent, Signal, warn_unknown_bounce_type},
     learning::{
         AddressRecord, AddressState, DomainRecord, DomainState, LEARNING_WINDOW_DAYS, Learned,
         LearningInput, ManualAction, learn,
     },
     lists::lists,
-    lookup::{BACKGROUND_LOOKUP_LIMIT, lookup_and_cache},
 };
 use crate::error::AppResult;
 use sqlx::{FromRow, PgConnection, PgPool, Postgres, Transaction};
@@ -492,49 +491,6 @@ pub async fn store_learned_state(
     Ok(())
 }
 
-/// Lookups [`refresh_learned_domains`] makes per run, at most.
-pub const REFRESH_LOOKUPS_PER_RUN: usize = 25;
-
-/// Re-applies the learning rule to every domain with a learned state other than `ok`, so
-/// states end when their bounces leave the window. A check refuses a blocked domain without
-/// looking it up, so a blocked domain whose cached lookup is no longer fresh is looked up here
-/// (one at a time, at most [`REFRESH_LOOKUPS_PER_RUN`] per run): a changed shape still moves
-/// it. Returns how many domains were looked at.
-pub async fn refresh_learned_domains(
-    pool: &PgPool,
-    dns: &dyn MailDns,
-    now: OffsetDateTime,
-) -> AppResult<usize> {
-    let domains = sqlx::query_as::<_, (String, String)>(
-        "SELECT domain, learned_state FROM intel_domains WHERE learned_state <> 'ok' ORDER BY domain LIMIT 1000",
-    )
-    .fetch_all(pool)
-    .await?;
-
-    let mut lookups = 0;
-    for (domain, state) in &domains {
-        let mut connection = pool.acquire().await?;
-        let mut throwaway = fresh_throwaway_shape(&mut connection, domain, now).await?;
-        if throwaway.is_none()
-            && DomainState::parse(state) == DomainState::Blocked
-            && lookups < REFRESH_LOOKUPS_PER_RUN
-        {
-            drop(connection);
-            lookups += 1;
-            throwaway = match lookup_and_cache(dns, pool, domain, BACKGROUND_LOOKUP_LIMIT).await {
-                Ok(records) => assess(domain, &records).throwaway,
-                Err(error) => {
-                    tracing::info!(%error, domain, "mail record lookup for a blocked domain failed");
-                    None
-                }
-            };
-            connection = pool.acquire().await?;
-        }
-        refresh_learned_state(&mut connection, domain, now, throwaway).await?;
-    }
-    Ok(domains.len())
-}
-
 async fn update_sender_day(
     transaction: &mut Transaction<'_, Postgres>,
     sender_domain: &str,
@@ -668,7 +624,7 @@ pub async fn load_evidence(
     })
 }
 
-async fn load_dns(connection: &mut PgConnection, domain: &str) -> AppResult<Option<CachedDns>> {
+pub async fn load_dns(connection: &mut PgConnection, domain: &str) -> AppResult<Option<CachedDns>> {
     Ok(sqlx::query_as::<_, DnsRow>(
         r#"
         SELECT checked_at, last_read_at, domain_exists, mx_known, mx_hosts, mx_count, null_mx,

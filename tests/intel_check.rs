@@ -297,10 +297,10 @@ async fn learned_states_end_when_the_bounces_leave_the_30_day_window() {
     // without anyone checking.
     age("a", 31).await;
     let intel = app.intel.clone().unwrap();
-    resend_router::intel::store::refresh_learned_domains(
-        &intel.pool,
-        intel.dns.as_ref(),
+    resend_router::intel::refresh::refresh_learned_domains(
+        &intel,
         time::OffsetDateTime::now_utc(),
+        &tokio::sync::watch::channel(false).1,
     )
     .await
     .unwrap();
@@ -309,10 +309,10 @@ async fn learned_states_end_when_the_bounces_leave_the_30_day_window() {
     // All three leave it: the learned state ends.
     age("b", 31).await;
     age("c", 40).await;
-    resend_router::intel::store::refresh_learned_domains(
-        &intel.pool,
-        intel.dns.as_ref(),
+    resend_router::intel::refresh::refresh_learned_domains(
+        &intel,
         time::OffsetDateTime::now_utc(),
+        &tokio::sync::watch::channel(false).1,
     )
     .await
     .unwrap();

@@ -18,6 +18,7 @@ pub mod lists;
 pub mod lookup;
 pub mod prune;
 pub mod recorder;
+pub mod refresh;
 pub mod schema;
 pub mod store;
 pub mod verdict;

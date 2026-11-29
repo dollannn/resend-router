@@ -61,6 +61,20 @@ pub async fn prune(
     )
     .await?;
 
+    // Re-lookup tries of domains no longer looked up.
+    delete_in_batches(
+        pool,
+        r#"
+        DELETE FROM intel_dns_refresh
+        WHERE domain IN (
+            SELECT domain FROM intel_dns_refresh WHERE tried_at < $1 LIMIT $2
+        )
+        "#,
+        now - Duration::days(DNS_CACHE_IDLE_DAYS),
+        shutdown,
+    )
+    .await?;
+
     let addresses = delete_in_batches(
         pool,
         r#"

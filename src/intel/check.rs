@@ -6,8 +6,8 @@ use super::{
     dns::{DNS_TIME_LIMIT, MailRecords, assess, cache_ttl},
     learning::{AddressState, DomainState, Learned, ManualAction, effective_domain_state},
     lists::lists,
-    lookup::MAX_LOOKUPS_IN_FLIGHT,
-    store::{self, CachedDns, StoredEvidence},
+    lookup::{MAX_LOOKUPS_IN_FLIGHT, MAX_LOOKUPS_PENDING, Waited},
+    store::{self, CachedDns, LearningFacts, StoredEvidence},
     verdict::{DnsOutcome, Evidence, Purpose, Reason, Verdict, decide, reasons},
 };
 use crate::error::AppResult;
@@ -25,6 +25,8 @@ pub const ANSWER_TIME_PROMISE: Duration = Duration::from_millis(1_200);
 pub const CHECK_TIME_LIMIT: Duration = Duration::from_millis(1_100);
 /// Kept free after waiting for DNS, for the queries that follow.
 pub const AFTER_DNS_RESERVE: Duration = Duration::from_millis(150);
+/// Limit for a check's follow-up writes, which run after its answer.
+pub const AFTER_ANSWER_WRITE_LIMIT: Duration = Duration::from_secs(5);
 /// A cache row's `last_read_at` is refreshed at most this often (pruning works in days).
 pub const DNS_READ_TOUCH_INTERVAL: time::Duration = time::Duration::days(1);
 
@@ -60,8 +62,9 @@ pub struct DomainSummary {
 pub struct CheckOutcome {
     pub response: CheckResponse,
     /// `skipped` (`system`, or allowed by hand), `not_needed` (refused without DNS), `cache`,
-    /// `lookup`, `failed`, `timeout` (the lookup goes on in the background), `busy` (too many
-    /// lookups running) or `not_reached`.
+    /// `lookup`, `failed`, `timeout` (the lookup goes on in the background), `queued` (it was
+    /// still waiting for a slot; it goes on), `busy` (too many lookups pending; none started) or
+    /// `not_reached`.
     pub dns: &'static str,
     /// Set when the answer is the fail-open fallback.
     pub degraded: Option<&'static str>,
@@ -128,9 +131,11 @@ async fn evaluate(
 
     // First what is known without a lookup: the tables, the lists and a fresh cached lookup.
     let cached = match &stored.dns {
-        Some(cached) if !allowed_by_hand => fresh_cached(intel, domain, cached, now).await,
+        Some(cached) if !allowed_by_hand => fresh_cached(domain, cached, now),
         _ => None,
     };
+    let touch_cache = cached.as_ref().is_some_and(|(_, touch)| *touch);
+    let cached = cached.map(|(records, _)| records);
     let (mut dns, mut dns_source) = match &cached {
         Some(records) => (DnsOutcome::Known(assess(domain, records)), "cache"),
         None => (DnsOutcome::Skipped, "skipped"),
@@ -170,22 +175,18 @@ async fn evaluate(
         }
     }
 
-    if let (Some(facts), Some(learned)) = (&stored.learning, learned)
-        && learned
-            .settled
-            .is_some_and(|settled| settled != facts.stored)
-    {
-        let mut connection = intel.pool.acquire().await?;
-        store::store_learned_state(
-            &mut connection,
-            domain,
-            now,
-            facts,
-            learned,
-            throwaway_shape(dns),
-        )
-        .await?;
-    }
+    // Best-effort writes happen after the answer (see `write_after_answer`).
+    let learned_write = match (stored.learning, learned) {
+        (Some(facts), Some(learned))
+            if learned
+                .settled
+                .is_some_and(|settled| settled != facts.stored) =>
+        {
+            Some((facts, learned, throwaway_shape(dns)))
+        }
+        _ => None,
+    };
+    write_after_answer(intel, domain, now, touch_cache, learned_write);
     let (state, _) = effective_domain_state(stored.manual, listed, evidence.learned_state);
     let reasons = reasons(&evidence);
 
@@ -222,66 +223,114 @@ async fn evaluate(
     })
 }
 
-/// The cached records if they are still fresh; marks the row read (at most once a day).
-async fn fresh_cached(
-    intel: &Intel,
+/// The cached records if they are still fresh, and whether the row should be marked read (at
+/// most once a day).
+fn fresh_cached(
     domain: &str,
     cached: &CachedDns,
     now: OffsetDateTime,
-) -> Option<MailRecords> {
+) -> Option<(MailRecords, bool)> {
     if now - cached.checked_at >= cache_ttl(domain, &cached.records) {
         return None;
     }
-    if now - cached.last_read_at >= DNS_READ_TOUCH_INTERVAL
-        && let Err(error) = store::touch_dns(&intel.pool, domain, now).await
-    {
-        tracing::warn!(%error, domain, "failed to mark cached mail records as read");
-    }
-    Some(cached.records.clone())
+    Some((
+        cached.records.clone(),
+        now - cached.last_read_at >= DNS_READ_TOUCH_INTERVAL,
+    ))
 }
 
-/// Starts a lookup and waits for it at most `wait`. A lookup still running then goes on in the
-/// background and caches its result for the next check.
-async fn look_up(intel: &Intel, domain: &str, wait: Duration) -> (DnsOutcome, &'static str) {
-    let Some(result) = intel
-        .lookups
-        .start(Arc::clone(&intel.dns), intel.pool.clone(), domain)
-    else {
-        tracing::warn!(
-            domain,
-            max_in_flight = MAX_LOOKUPS_IN_FLIGHT,
-            "too many mail record lookups running; domain_unknown"
-        );
-        return (DnsOutcome::Unknown, "busy");
-    };
-
-    match tokio::time::timeout(wait, result).await {
-        Ok(Ok(Ok(records))) if records.is_entirely_unknown() => {
-            tracing::info!(
+/// The writes a check makes that its answer does not depend on: marking a cached row read,
+/// and storing a learned state that changed. They run in a task of their own after the answer,
+/// bounded by `AFTER_ANSWER_WRITE_LIMIT`; a failure is logged and changes no answer. (Before,
+/// they were awaited first: under pool contention, or a row lock held by a forget, a computed
+/// refusal became the fail-open fallback.)
+fn write_after_answer(
+    intel: &Intel,
+    domain: &str,
+    now: OffsetDateTime,
+    touch_cache: bool,
+    learned_write: Option<(LearningFacts, Learned, Option<bool>)>,
+) {
+    if !touch_cache && learned_write.is_none() {
+        return;
+    }
+    let pool = intel.pool.clone();
+    let domain = domain.to_string();
+    tokio::spawn(async move {
+        let writes = async {
+            if touch_cache && let Err(error) = store::touch_dns(&pool, &domain, now).await {
+                tracing::warn!(%error, domain, "failed to mark cached mail records as read");
+            }
+            if let Some((facts, learned, throwaway)) = learned_write {
+                let stored = async {
+                    let mut connection = pool.acquire().await?;
+                    store::store_learned_state(
+                        &mut connection,
+                        &domain,
+                        now,
+                        &facts,
+                        learned,
+                        throwaway,
+                    )
+                    .await
+                };
+                if let Err(error) = stored.await {
+                    tracing::warn!(%error, domain, "failed to store a changed learned state; the next check or the periodic refresh tries again");
+                }
+            }
+        };
+        if tokio::time::timeout(AFTER_ANSWER_WRITE_LIMIT, writes)
+            .await
+            .is_err()
+        {
+            tracing::warn!(
                 domain,
-                "every mail record query failed; domain_unknown, not cached"
+                "a check's follow-up writes took too long; abandoned"
             );
+        }
+    });
+}
+
+/// Joins or starts the domain's lookup and waits for it at most `wait`. A lookup still under
+/// way then goes on in the background and caches its result for the next check.
+async fn look_up(intel: &Intel, domain: &str, wait: Duration) -> (DnsOutcome, &'static str) {
+    let waited = intel
+        .lookups
+        .lookup(Arc::clone(&intel.dns), intel.pool.clone(), domain, wait)
+        .await;
+    match waited {
+        Waited::Done(Ok(records)) if records.is_entirely_unknown() => {
             (DnsOutcome::Unknown, "failed")
         }
-        Ok(Ok(Ok(records))) => (DnsOutcome::Known(assess(domain, &records)), "lookup"),
-        Ok(Ok(Err(error))) => {
+        Waited::Done(Ok(records)) => (DnsOutcome::Known(assess(domain, &records)), "lookup"),
+        Waited::Done(Err(error)) => {
             tracing::info!(%error, domain, "mail record lookup failed; domain_unknown");
             (DnsOutcome::Unknown, "failed")
         }
-        Ok(Err(_)) => {
-            tracing::warn!(
-                domain,
-                "mail record lookup ended without an answer; domain_unknown"
-            );
-            (DnsOutcome::Unknown, "failed")
-        }
-        Err(_) => {
+        Waited::StillRunning => {
             tracing::info!(
                 domain,
                 waited_ms = wait.as_millis() as u64,
                 "mail record lookup still running; domain_unknown now, it goes on in the background for the next check"
             );
             (DnsOutcome::Unknown, "timeout")
+        }
+        Waited::StillWaiting => {
+            tracing::info!(
+                domain,
+                waited_ms = wait.as_millis() as u64,
+                max_in_flight = MAX_LOOKUPS_IN_FLIGHT,
+                "mail record lookup still waiting for a slot; domain_unknown now, it goes on in the background"
+            );
+            (DnsOutcome::Unknown, "queued")
+        }
+        Waited::Full => {
+            tracing::warn!(
+                domain,
+                max_pending = MAX_LOOKUPS_PENDING,
+                "too many mail record lookups pending; domain_unknown"
+            );
+            (DnsOutcome::Unknown, "busy")
         }
     }
 }
