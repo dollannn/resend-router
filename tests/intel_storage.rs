@@ -248,7 +248,8 @@ async fn retention_deletes_events_30_days_after_their_deliveries_finished() {
     .await
     .unwrap();
 
-    let deleted = retention::delete_finished_events(&db.pool, Duration::days(30), now)
+    let (_stop, shutdown) = watch::channel(false);
+    let deleted = retention::delete_finished_events(&db.pool, Duration::days(30), now, &shutdown)
         .await
         .unwrap();
 
@@ -463,7 +464,8 @@ async fn intelligence_retention_prunes_old_facts_idle_addresses_and_idle_dns_row
     .await
     .unwrap();
 
-    let outcome = prune::prune(&intel.pool, OffsetDateTime::now_utc())
+    let (_stop, shutdown) = watch::channel(false);
+    let outcome = prune::prune(&intel.pool, OffsetDateTime::now_utc(), &shutdown)
         .await
         .unwrap();
     assert_eq!(
@@ -501,7 +503,7 @@ async fn intelligence_retention_prunes_old_facts_idle_addresses_and_idle_dns_row
 
     // A second run finds nothing more.
     assert_eq!(
-        prune::prune(&intel.pool, OffsetDateTime::now_utc())
+        prune::prune(&intel.pool, OffsetDateTime::now_utc(), &shutdown)
             .await
             .unwrap(),
         PruneOutcome::default()
@@ -542,6 +544,51 @@ async fn intel_schema_is_applied_once_and_is_idempotent() {
         resend_router::intel::schema::apply(&db.pool).await.unwrap(),
         1
     );
+
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn retention_works_in_small_batches_and_stops_on_shutdown() {
+    let db = TestDb::new().await;
+    let now = OffsetDateTime::now_utc();
+    let body = event_body("email.delivered", SENDER, "x@customer.example", None);
+    for index in 0..250 {
+        store_routed_event(
+            &db,
+            &format!("msg_batch_{index}"),
+            &body,
+            now - Duration::days(40),
+        )
+        .await;
+    }
+    sqlx::query(
+        "UPDATE delivery_jobs SET status = 'succeeded', completed_at = now() - interval '31 days'",
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap();
+
+    // Already shutting down: one batch of RETENTION_BATCH, then it stops.
+    let (stop, shutdown) = watch::channel(true);
+    let first = retention::delete_finished_events(&db.pool, Duration::days(30), now, &shutdown)
+        .await
+        .unwrap();
+    assert_eq!(first, retention::RETENTION_BATCH as u64);
+    drop(stop);
+
+    // Running: the rest, in batches with a pause between them.
+    let (_stop, shutdown) = watch::channel(false);
+    let started = std::time::Instant::now();
+    let rest = retention::delete_finished_events(&db.pool, Duration::days(30), now, &shutdown)
+        .await
+        .unwrap();
+    assert_eq!(rest, 150);
+    assert!(
+        started.elapsed() >= retention::RETENTION_PAUSE,
+        "paused between the two batches"
+    );
+    assert_eq!(db.count("SELECT count(*) FROM webhook_events").await, 0);
 
     db.cleanup().await;
 }

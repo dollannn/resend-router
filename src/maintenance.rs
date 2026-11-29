@@ -19,6 +19,9 @@ use tokio::{sync::watch, time::Instant};
 pub const HEALTH_CHECK_INTERVAL: Duration = Duration::from_secs(5 * 60);
 /// How often event retention and intelligence retention run.
 pub const RETENTION_INTERVAL: Duration = Duration::from_secs(60 * 60);
+/// Neither retention runs before this long after startup (so a restart loop deletes nothing);
+/// the first run is at the first maintenance tick after it, about five minutes in.
+pub const RETENTION_START_DELAY: Duration = Duration::from_secs(3 * 60);
 
 pub fn is_needed(config: &Config) -> bool {
     config.intel.is_some() || config.event_retention_days.is_some()
@@ -40,6 +43,7 @@ pub async fn run(
     let mut backfilled = intel.is_none();
     let mut last_retention: Option<Instant> = None;
     let mut last_intel_prune: Option<Instant> = None;
+    let retention_from = Instant::now() + RETENTION_START_DELAY;
 
     loop {
         if *shutdown.borrow() {
@@ -70,9 +74,12 @@ pub async fn run(
                 tracing::error!(%error, "refreshing learned domain states failed");
             }
 
-            if backfilled && last_intel_prune.is_none_or(|at| at.elapsed() >= RETENTION_INTERVAL) {
+            if backfilled
+                && Instant::now() >= retention_from
+                && last_intel_prune.is_none_or(|at| at.elapsed() >= RETENTION_INTERVAL)
+            {
                 last_intel_prune = Some(Instant::now());
-                match prune::prune(&intel.pool, OffsetDateTime::now_utc()).await {
+                match prune::prune(&intel.pool, OffsetDateTime::now_utc(), &shutdown).await {
                     Ok(outcome) => tracing::info!(
                         deleted_facts = outcome.facts,
                         deleted_addresses = outcome.addresses,
@@ -88,6 +95,7 @@ pub async fn run(
 
         if let Some(days) = config.event_retention_days
             && backfilled
+            && Instant::now() >= retention_from
             && last_retention.is_none_or(|at| at.elapsed() >= RETENTION_INTERVAL)
         {
             last_retention = Some(Instant::now());
@@ -95,6 +103,7 @@ pub async fn run(
                 db.pool(),
                 time::Duration::days(i64::from(days)),
                 OffsetDateTime::now_utc(),
+                &shutdown,
             )
             .await
             {

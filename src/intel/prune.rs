@@ -1,9 +1,11 @@
-//! Retention for the intelligence tables. Domain rows, the daily sender numbers and alerts
+//! Retention for the intelligence tables, as gentle as event retention (batches of 100, a
+//! pause between them, a stop on shutdown). Domain rows, the daily sender numbers and alerts
 //! are kept.
 
-use crate::error::AppResult;
+use crate::{error::AppResult, retention::delete_in_batches};
 use sqlx::PgPool;
 use time::{Duration, OffsetDateTime};
+use tokio::sync::watch;
 
 /// Facts older than this (by event time) are deleted. Deduplication of a replayed event lasts
 /// as long.
@@ -12,7 +14,6 @@ pub const FACT_RETENTION_DAYS: i64 = 35;
 pub const ADDRESS_RETENTION_DAYS: i64 = 395;
 /// DNS cache rows neither read nor refreshed for this long are deleted.
 pub const DNS_CACHE_IDLE_DAYS: i64 = 30;
-const PRUNE_BATCH: i64 = 1_000;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PruneOutcome {
@@ -21,7 +22,11 @@ pub struct PruneOutcome {
     pub dns_rows: u64,
 }
 
-pub async fn prune(pool: &PgPool, now: OffsetDateTime) -> AppResult<PruneOutcome> {
+pub async fn prune(
+    pool: &PgPool,
+    now: OffsetDateTime,
+    shutdown: &watch::Receiver<bool>,
+) -> AppResult<PruneOutcome> {
     let facts = delete_in_batches(
         pool,
         r#"
@@ -34,6 +39,7 @@ pub async fn prune(pool: &PgPool, now: OffsetDateTime) -> AppResult<PruneOutcome
         )
         "#,
         now - Duration::days(FACT_RETENTION_DAYS),
+        shutdown,
     )
     .await?;
 
@@ -50,35 +56,28 @@ pub async fn prune(pool: &PgPool, now: OffsetDateTime) -> AppResult<PruneOutcome
         )
         "#,
         now - Duration::days(ADDRESS_RETENTION_DAYS),
+        shutdown,
     )
     .await?;
 
-    let dns_rows =
-        sqlx::query("DELETE FROM intel_domain_dns WHERE GREATEST(checked_at, last_read_at) < $1")
-            .bind(now - Duration::days(DNS_CACHE_IDLE_DAYS))
-            .execute(pool)
-            .await?
-            .rows_affected();
+    let dns_rows = delete_in_batches(
+        pool,
+        r#"
+        DELETE FROM intel_domain_dns
+        WHERE domain IN (
+            SELECT domain FROM intel_domain_dns
+            WHERE GREATEST(checked_at, last_read_at) < $1
+            LIMIT $2
+        )
+        "#,
+        now - Duration::days(DNS_CACHE_IDLE_DAYS),
+        shutdown,
+    )
+    .await?;
 
     Ok(PruneOutcome {
         facts,
         addresses,
         dns_rows,
     })
-}
-
-async fn delete_in_batches(pool: &PgPool, sql: &str, cutoff: OffsetDateTime) -> AppResult<u64> {
-    let mut deleted = 0;
-    loop {
-        let batch = sqlx::query(sql)
-            .bind(cutoff)
-            .bind(PRUNE_BATCH)
-            .execute(pool)
-            .await?
-            .rows_affected();
-        deleted += batch;
-        if batch < PRUNE_BATCH as u64 {
-            return Ok(deleted);
-        }
-    }
 }
