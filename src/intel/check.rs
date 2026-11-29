@@ -79,16 +79,16 @@ pub async fn check(intel: &Intel, address: &str, purpose: Purpose) -> CheckOutco
     match tokio::time::timeout(CHECK_TIME_LIMIT, evaluate(intel, &hash, &domain, purpose)).await {
         Ok(Ok(outcome)) => outcome,
         Ok(Err(error)) => {
-            tracing::error!(%error, domain, "intel check failed; answering allow with domain_unknown");
-            fallback(domain, "error")
+            tracing::error!(%error, domain, "intel check failed; answering from the bundled lists only");
+            fallback(domain, purpose, "error")
         }
         Err(_) => {
             tracing::warn!(
                 domain,
                 limit_ms = CHECK_TIME_LIMIT.as_millis() as u64,
-                "intel check timed out; answering allow with domain_unknown"
+                "intel check timed out; answering from the bundled lists only"
             );
-            fallback(domain, "timeout")
+            fallback(domain, purpose, "timeout")
         }
     }
 }
@@ -197,12 +197,20 @@ async fn resolve_dns(
     }
 }
 
-fn fallback(domain: String, why: &'static str) -> CheckOutcome {
+/// The answer when the database or the time budget fails: everything that needs the
+/// database or DNS fails open (`domain_unknown`), but the in-memory throwaway list still
+/// applies, so a listed domain is refused for `signup` and `user_sent`. Manual entries cannot
+/// be read here, so a listed domain that was allowed by hand is refused too.
+fn fallback(domain: String, purpose: Purpose, why: &'static str) -> CheckOutcome {
     let listed = lists().is_disposable(&domain);
+    let mut reasons = vec![Reason::DomainUnknown];
+    if listed {
+        reasons.insert(0, Reason::DomainDisposable);
+    }
     CheckOutcome {
         response: CheckResponse {
-            verdict: Verdict::Allow,
-            reasons: vec![Reason::DomainUnknown],
+            verdict: decide(purpose, &reasons),
+            reasons,
             address: AddressSummary::default(),
             domain: unknown_domain(domain, listed),
         },
@@ -224,4 +232,35 @@ fn unknown_domain(name: String, listed: bool) -> DomainSummary {
 
 fn truncate_to_seconds(at: OffsetDateTime) -> OffsetDateTime {
     at.replace_nanosecond(0).unwrap_or(at)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fallback;
+    use crate::intel::{
+        learning::DomainState,
+        verdict::{Purpose, Reason, Verdict},
+    };
+
+    #[test]
+    fn fallback_fails_open_except_for_listed_domains() {
+        let ordinary = fallback("customer.example".to_string(), Purpose::Signup, "error");
+        assert_eq!(ordinary.response.verdict, Verdict::Allow);
+        assert_eq!(ordinary.response.reasons, vec![Reason::DomainUnknown]);
+        assert_eq!(ordinary.degraded, Some("error"));
+
+        for purpose in [Purpose::Signup, Purpose::UserSent] {
+            let listed = fallback("mailinator.com".to_string(), purpose, "timeout");
+            assert_eq!(listed.response.verdict, Verdict::Refuse, "{purpose:?}");
+            assert_eq!(
+                listed.response.reasons,
+                vec![Reason::DomainDisposable, Reason::DomainUnknown]
+            );
+            assert!(listed.response.domain.listed);
+            assert_eq!(listed.response.domain.state, DomainState::Blocked);
+        }
+
+        let system = fallback("mailinator.com".to_string(), Purpose::System, "timeout");
+        assert_eq!(system.response.verdict, Verdict::Allow);
+    }
 }

@@ -203,10 +203,23 @@ async fn intelligence_failure_does_not_block_routing() {
         1
     );
 
-    // The check endpoint fails open as well.
+    // The check endpoint fails open as well...
     let body = app.check("someone@customer.example", "signup").await;
     assert_eq!(body["verdict"], "allow");
     assert_eq!(common::reasons(&body), vec!["domain_unknown"]);
+
+    // ...except that the in-memory throwaway list still applies.
+    for purpose in ["signup", "user_sent"] {
+        let listed = app.check("someone@mailinator.com", purpose).await;
+        assert_eq!(listed["verdict"], "refuse", "{purpose}");
+        assert_eq!(
+            common::reasons(&listed),
+            vec!["domain_disposable", "domain_unknown"]
+        );
+        assert_eq!(listed["domain"]["listed"], true);
+    }
+    let system = app.check("someone@mailinator.com", "system").await;
+    assert_eq!(system["verdict"], "allow");
 
     app.cleanup().await;
 }
