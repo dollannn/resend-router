@@ -119,11 +119,11 @@ Recording never blocks routing: it runs after the event is stored and queued, ha
 
 In the same transaction as the fact, the router keeps current:
 
-- **Per address** (`intel_addresses`, by hash): delivered, hard bounces, soft bounces, complaints, first seen, last event, last hard bounce, and a state: `ok`, `bounced` (a hard bounce), `complained` (permanent). A delivery that happens after the last hard bounce returns a `bounced` address to `ok`.
+- **Per address** (`intel_addresses`, by hash): delivered, hard bounces, soft bounces, complaints, first seen, last event, last hard bounce, suppressions, and a state: `ok`, `bounced` (a hard bounce, or Resend suppressed the address), `complained` (permanent). A delivery that happens after the last hard bounce and the last suppression returns a `bounced` address to `ok`.
 - **Per recipient domain** (`intel_domains`): the same counters, the number of distinct addresses and of distinct hard-bounced addresses, and a state (`ok`, `suspect`, `blocked`) with its source (`learned`, `list`, `manual`).
 - **Per sender domain and UTC day** (`intel_sender_daily`): sent, delivered, hard bounces, soft bounces, complaints.
 
-`email.bounced` with bounce type `Permanent` (or a missing or unknown type, since Resend documents `email.bounced` as a permanent rejection) is a hard bounce; `Transient`, `Temporary` and `Undetermined` are soft. `email.received` (inbound) and non-email events are kept as facts but change no counter.
+`email.bounced` with bounce type `Permanent` (or a missing or unknown type, since Resend documents `email.bounced` as a permanent rejection) is a hard bounce; `Transient`, `Temporary` and `Undetermined` are soft. `email.suppressed` (Resend refused to send because the address is on the account's suppression list, which only happens after a bounce or complaint) marks the address `bounced`, so `/v1/check` answers `address_hard_bounced` with `hard_bounces` possibly 0. It is address state only: it is not a send, does not count in the sender's numbers or bounce rate, and does not feed the domain learning rule. `email.received` (inbound) and non-email events are kept as facts but change no counter.
 
 On first start with intelligence on, the facts are backfilled once from the existing `webhook_events` rows.
 
@@ -159,7 +159,7 @@ Domains are lowercase, without `@` or a trailing dot.
 
 ### Mail records
 
-For a domain not seen in the last day, `/v1/check` looks up (2-second limit, cached a day in `intel_domain_dns`) its MX records, whether it has a null MX, whether the MX hosts resolve, whether the domain itself has an address record, and its SPF record. A failed or timed-out lookup is never a refusal: it gives `domain_unknown` and is not cached.
+For a domain not seen in the last day, `/v1/check` looks up (2-second limit, cached in `intel_domain_dns`) its MX records, whether it has a null MX, whether the MX hosts resolve (at most 5 are tried, the first by preference), whether the domain itself has an address record, and its SPF record. Answers are cached for a day, except "the domain does not exist" (NXDOMAIN), which is cached for an hour. A failed or timed-out lookup is never a refusal: it gives `domain_unknown` and is not cached.
 
 A domain **cannot receive mail** when it has a null MX, or no MX and no address record, or MX hosts that do not resolve. The **throwaway pattern** is: the only MX is `mail.<the domain>`, the domain itself has no address record, and SPF is a single `ip4` mechanism (plus an optional `all`). It makes an address `risky`, never `refuse` by itself.
 
@@ -185,7 +185,7 @@ Content-Type: application/json
 401  missing or wrong token
 ```
 
-Also: `400` for a body that is not `{address, purpose}`, `429` (with `Retry-After: 60`) over the per-client rate limit. `last_hard_bounce_at` is `null` when there was none. For an invalid address, `domain.name` is the best-effort part after the last `@` (possibly empty). `domain.listed` means "on the throwaway list"; such a domain has `state: "blocked"` and the reason `domain_disposable`.
+Also: `400` for a body that is not `{address, purpose}`, `413` for a body over 4 KiB, `429` (with `Retry-After: 60`) over the per-client rate limit. An address over 320 characters is `address_invalid` with no further work (its `domain.name` is empty). `last_hard_bounce_at` is `null` when there was none. For an invalid address, `domain.name` is the best-effort part after the last `@` (possibly empty). `domain.listed` means "on the throwaway list"; such a domain has `state: "blocked"` and the reason `domain_disposable`.
 
 Verdicts by purpose:
 
@@ -194,7 +194,7 @@ Verdicts by purpose:
 | `signup` (a stranger asks us to mail an address), `user_sent` (a customer typed the address) | `address_invalid`, `address_hard_bounced`, `address_complained`, `domain_disposable`, `domain_blocked`, `domain_no_mail` | `domain_suspect`, `domain_throwaway_pattern` |
 | `system` (mail we owe an existing account) | `address_hard_bounced`, `address_complained` | never |
 
-Anything else is `allow`; the reasons are listed either way. The call answers within 3 seconds: if the database is unavailable or the check runs out of time, it answers `allow` with `domain_unknown`. Each check is logged with the client's name, purpose, verdict, reasons and domain, never the address.
+Anything else is `allow`; the reasons are listed either way. The call answers within 3 seconds. If the database is unavailable or the check runs out of time, everything that needs the database or DNS fails open with `domain_unknown`, but the bundled throwaway list still applies: a listed domain gets `domain_disposable` and is refused for `signup` and `user_sent` (manual entries cannot be read then, so this includes a listed domain allowed by hand); anything else is `allow`. Each check is logged with the client's name, purpose, verdict, reasons and domain, never the address.
 
 ### Sending health
 
@@ -214,6 +214,14 @@ The POST is signed like a forwarded delivery (same headers and signature input, 
 ## Retention
 
 With `EVENT_RETENTION_DAYS` set, an hourly job deletes a routed event (raw body and headers), its delivery jobs and their attempts once every job of the event has `succeeded` or `failed` and the last one completed more than that many days ago. Events with a job still queued or retrying are kept. When intelligence is on, retention waits until the backfill has read the events.
+
+Whenever intelligence is on, the same hourly job also keeps its own tables small (no variable needed):
+
+- facts older than 395 days (by event time) are deleted (`INTEL_RETENTION_DAYS` in `src/intel/prune.rs`),
+- an address row with no event for 395 days is deleted,
+- a DNS cache row neither read nor refreshed for 30 days is deleted (`DNS_CACHE_IDLE_DAYS`).
+
+Domain rows, the daily sender numbers and alerts are kept.
 
 ## Railway deployment
 
