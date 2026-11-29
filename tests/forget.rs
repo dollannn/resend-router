@@ -450,6 +450,161 @@ async fn forgetting_the_only_delivered_address_keeps_the_domain_ok() {
     app.cleanup().await;
 }
 
+/// Round 6: a suppression in the range, at SQL level. `email.suppressed` makes an address
+/// `bounced`; forgetting the range undoes it, and the fact is marked.
+#[tokio::test]
+async fn a_suppression_in_the_range_is_forgotten() {
+    let app = app().await;
+    let now = OffsetDateTime::now_utc();
+    let range = (now - Duration::hours(4))..(now - Duration::hours(2));
+    event(
+        &app,
+        "email.suppressed",
+        "suppressed-in-range@customer.example",
+        None,
+        now - Duration::hours(3),
+    )
+    .await;
+    event(
+        &app,
+        "email.suppressed",
+        "suppressed-later@customer.example",
+        None,
+        now - Duration::hours(1),
+    )
+    .await;
+    for address in [
+        "suppressed-in-range@customer.example",
+        "suppressed-later@customer.example",
+    ] {
+        assert_eq!(verdict(&app, address).await.0, "refuse", "{address}");
+    }
+    let state_of = |address: &'static str| {
+        let (pool, hash) = (app.db.pool.clone(), hash(&app, address));
+        async move {
+            sqlx::query_as::<_, (String, i64, Option<OffsetDateTime>)>(
+                "SELECT state, suppressions, last_suppressed_at FROM intel_addresses WHERE address_hash = $1",
+            )
+            .bind(hash)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        }
+    };
+
+    let counts = forget::forget_bounces(&app.db.pool, range, &reason("outage"), false, now)
+        .await
+        .unwrap();
+    assert_eq!(
+        (counts.facts, counts.addresses, counts.addresses_cleared),
+        (1, 1, 1)
+    );
+    assert_eq!(
+        state_of("suppressed-in-range@customer.example").await,
+        ("ok".to_string(), 0, None)
+    );
+    assert_eq!(
+        state_of("suppressed-later@customer.example").await.0,
+        "bounced",
+        "outside the range: kept"
+    );
+    assert_eq!(
+        app.db
+            .count(
+                "SELECT count(*) FROM intel_forgotten_facts x JOIN intel_facts f ON f.id = x.fact_id WHERE f.signal = 'suppressed'"
+            )
+            .await,
+        1
+    );
+
+    app.cleanup().await;
+}
+
+/// Round 6: a forget running while the recorder writes neither deadlocks nor loses an event,
+/// and an event recorded meanwhile is kept.
+#[tokio::test]
+async fn a_forget_while_the_recorder_writes_loses_nothing() {
+    let app = app().await;
+    let now = OffsetDateTime::now_utc();
+    let range = (now - Duration::hours(4))..(now - Duration::hours(2));
+    for index in 0..60 {
+        bounce(
+            &app,
+            &format!("outage-{index}@busy.example"),
+            now - Duration::hours(3),
+        )
+        .await;
+    }
+    let facts_before = app.db.count("SELECT count(*) FROM intel_facts").await;
+
+    // Meanwhile: new bounces (after the range) for the first 20, deliveries elsewhere.
+    let mut writes = Vec::new();
+    for index in 0..200 {
+        let (to, bounce_type, event_type) = if index < 20 {
+            (
+                format!("outage-{index}@busy.example"),
+                Some("Permanent"),
+                "email.bounced",
+            )
+        } else {
+            (
+                format!("other-{index}@busy.example"),
+                None,
+                "email.delivered",
+            )
+        };
+        let mut data =
+            json!({ "email_id": Uuid::new_v4().to_string(), "from": SENDER, "to": [to] });
+        if let Some(bounce_type) = bounce_type {
+            data["bounce"] =
+                json!({ "type": bounce_type, "subType": "General", "message": "made-up" });
+        }
+        writes.push(
+            serde_json::to_vec(&json!({
+                "type": event_type,
+                "created_at": now.format(&Rfc3339).unwrap(),
+                "data": data,
+            }))
+            .unwrap(),
+        );
+    }
+    let posting = async {
+        for (index, body) in writes.iter().enumerate() {
+            let status = app
+                .post_webhook_unsettled(&format!("msg_busy_{index}"), body)
+                .await;
+            assert!(status.is_success());
+        }
+    };
+    let outage = reason("outage");
+    let (counts, ()) = tokio::join!(
+        forget::forget_bounces(&app.db.pool, range, &outage, false, now),
+        posting
+    );
+    let counts = counts.unwrap();
+    app.settle().await;
+
+    assert_eq!(app.recorder.as_ref().unwrap().dropped(), 0, "no event lost");
+    assert_eq!(
+        app.db.count("SELECT count(*) FROM intel_facts").await,
+        facts_before + 200
+    );
+    assert_eq!(counts.facts, 60);
+    // The 20 that bounced again are refused for that newer bounce; the other 40 are ok.
+    for index in 0..60 {
+        let expected = if index < 20 { "refuse" } else { "allow" };
+        assert_eq!(
+            verdict(&app, &format!("outage-{index}@busy.example"))
+                .await
+                .0,
+            expected,
+            "outage-{index}"
+        );
+    }
+
+    app.cleanup().await;
+}
+
 /// The binary itself: the address comes from standard input, and nothing it prints or logs
 /// holds the address or its digest.
 #[tokio::test]

@@ -369,3 +369,26 @@ async fn a_second_router_on_a_taken_port_claims_nothing() {
     drop(held);
     db.cleanup().await;
 }
+
+/// The address on standard input: exactly one line, at most 1 KiB, never repeated.
+#[tokio::test]
+async fn standard_input_must_hold_exactly_one_short_address() {
+    let env = Env::unreachable();
+    let long = format!("{}@customer.example\n", "x".repeat(1100));
+    for (stdin, expected) in [
+        (
+            "first@customer.example\nsecond@customer.example\n",
+            "exactly one address",
+        ),
+        (long.as_str(), "too long"),
+        ("", "empty"),
+        ("\n  \n", "empty"),
+        ("not an address\n", "does not hold a valid address"),
+    ] {
+        let (code, output) = env.run(&["forget-address", "--reason", "asked"], stdin);
+        assert_eq!(code, Some(2), "{output}");
+        assert!(output.contains(expected), "{expected}: {output}");
+        assert!(!output.contains("@customer.example"), "{output}");
+        assert!(!output.contains("not an address"), "{output}");
+    }
+}

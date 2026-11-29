@@ -12,8 +12,8 @@ CREATE TABLE IF NOT EXISTS intel_forgotten_facts (
 
 CREATE INDEX IF NOT EXISTS intel_forgotten_facts_occurred_idx ON intel_forgotten_facts (occurred_at);
 
--- One row per forget command that changed something (not for --dry-run): what was done, the
--- operator's reason and the counts. Never an address or a digest. Kept.
+-- One row per forget command run for real, even when it changed nothing (none for --dry-run):
+-- what was done, the operator's reason and the counts. Never an address or a digest. Kept.
 CREATE TABLE IF NOT EXISTS intel_audit (
     id uuid PRIMARY KEY,
     action text NOT NULL CHECK (action IN ('forget_address', 'forget_bounces')),
