@@ -437,11 +437,11 @@ async fn intelligence_retention_prunes_old_facts_idle_addresses_and_idle_dns_row
     sqlx::query(
         r#"
         INSERT INTO intel_domain_dns
-            (domain, checked_at, last_read_at, domain_exists, mx_hosts, null_mx, mx_resolves, has_address, spf)
+            (domain, checked_at, last_read_at, domain_exists, mx_known, mx_hosts, mx_count, null_mx, mx_resolves, has_address, spf_known, spf)
         VALUES
-            ('fresh.example', now(), now(), true, '{mx.fresh.example}', false, true, true, NULL),
-            ('read-lately.example', now() - interval '40 days', now() - interval '5 days', true, '{mx.read-lately.example}', false, true, true, NULL),
-            ('idle.example', now() - interval '31 days', now() - interval '31 days', true, '{mx.idle.example}', false, true, true, NULL)
+            ('fresh.example', now(), now(), true, true, '{mx.fresh.example}', 1, false, true, true, true, NULL),
+            ('read-lately.example', now() - interval '40 days', now() - interval '5 days', true, true, '{mx.read-lately.example}', 1, false, true, true, true, NULL),
+            ('idle.example', now() - interval '31 days', now() - interval '31 days', true, true, '{mx.idle.example}', 1, false, true, true, true, NULL)
         "#,
     )
     .execute(&app.db.pool)

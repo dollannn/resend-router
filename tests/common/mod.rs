@@ -184,23 +184,38 @@ impl MailDns for StubDns {
 
 pub fn healthy_records(domain: &str) -> MailRecords {
     MailRecords {
-        domain_exists: true,
-        mx_hosts: vec![format!("mx1.{domain}"), format!("mx2.{domain}")],
+        domain_exists: Some(true),
+        mx_hosts: Some(vec![format!("mx1.{domain}"), format!("mx2.{domain}")]),
+        mx_count: 2,
         null_mx: false,
-        mx_resolves: true,
-        has_address: true,
-        spf: Some("v=spf1 include:_spf.example.net ~all".to_string()),
+        mx_resolves: Some(true),
+        has_address: Some(true),
+        spf: Some(Some("v=spf1 include:_spf.example.net ~all".to_string())),
     }
 }
 
 pub fn throwaway_records(domain: &str) -> MailRecords {
     MailRecords {
-        domain_exists: true,
-        mx_hosts: vec![format!("mail.{domain}")],
+        domain_exists: Some(true),
+        mx_hosts: Some(vec![format!("mail.{domain}")]),
+        mx_count: 1,
         null_mx: false,
-        mx_resolves: true,
-        has_address: false,
-        spf: Some("v=spf1 ip4:192.0.2.10 -all".to_string()),
+        mx_resolves: Some(true),
+        has_address: Some(false),
+        spf: Some(Some("v=spf1 ip4:192.0.2.10 -all".to_string())),
+    }
+}
+
+/// NXDOMAIN on every query.
+pub fn missing_domain_records() -> MailRecords {
+    MailRecords {
+        domain_exists: Some(false),
+        mx_hosts: Some(vec![]),
+        mx_count: 0,
+        null_mx: false,
+        mx_resolves: Some(false),
+        has_address: Some(false),
+        spf: Some(None),
     }
 }
 

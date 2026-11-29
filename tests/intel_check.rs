@@ -262,26 +262,21 @@ async fn reason_domain_blocked_by_hand_and_allow_by_hand() {
 async fn reason_domain_no_mail() {
     let app = app().await;
     let null_mx = MailRecords {
-        mx_hosts: vec![".".to_string()],
+        mx_hosts: Some(vec![".".to_string()]),
+        mx_count: 1,
         null_mx: true,
-        mx_resolves: false,
+        mx_resolves: Some(false),
         ..healthy_records("null-mx.example")
     };
-    let nothing = MailRecords {
-        domain_exists: false,
-        mx_hosts: vec![],
-        null_mx: false,
-        mx_resolves: false,
-        has_address: false,
-        spf: None,
-    };
+    let nothing = common::missing_domain_records();
     let dangling = MailRecords {
-        mx_resolves: false,
+        mx_resolves: Some(false),
         ..healthy_records("dangling-mx.example")
     };
     let address_only = MailRecords {
-        mx_hosts: vec![],
-        mx_resolves: false,
+        mx_hosts: Some(vec![]),
+        mx_count: 0,
+        mx_resolves: Some(false),
         ..healthy_records("address-only.example")
     };
     app.dns.set("null-mx.example", StubAnswer::Records(null_mx));
@@ -600,17 +595,17 @@ async fn reading_a_cached_row_marks_it_read() {
 }
 
 #[tokio::test]
-async fn a_missing_domain_is_cached_for_an_hour_only() {
+async fn refusals_and_unknowns_are_cached_for_15_minutes_clean_results_for_a_day() {
     let app = app().await;
     app.dns.set(
         "gone.example",
+        StubAnswer::Records(common::missing_domain_records()),
+    );
+    app.dns.set(
+        "half-known.example",
         StubAnswer::Records(MailRecords {
-            domain_exists: false,
-            mx_hosts: vec![],
-            null_mx: false,
-            mx_resolves: false,
-            has_address: false,
-            spf: None,
+            has_address: None,
+            ..healthy_records("half-known.example")
         }),
     );
 
@@ -619,21 +614,71 @@ async fn a_missing_domain_is_cached_for_an_hour_only() {
         "refuse",
         &["domain_no_mail"],
     );
-    app.check("b@gone.example", "signup").await;
+    app.check("a@half-known.example", "signup").await;
     app.check("a@still-here.example", "signup").await;
-    assert_eq!(app.dns.lookup_count(), 2, "both cached");
+    app.check("b@gone.example", "signup").await;
+    app.check("b@half-known.example", "signup").await;
+    app.check("b@still-here.example", "signup").await;
+    assert_eq!(app.dns.lookup_count(), 3, "all three cached");
 
-    sqlx::query("UPDATE intel_domain_dns SET checked_at = now() - interval '61 minutes'")
+    sqlx::query("UPDATE intel_domain_dns SET checked_at = now() - interval '16 minutes'")
         .execute(&app.db.pool)
         .await
         .unwrap();
     app.check("c@gone.example", "signup").await;
-    app.check("b@still-here.example", "signup").await;
+    app.check("c@half-known.example", "signup").await;
+    app.check("c@still-here.example", "signup").await;
     assert_eq!(
         app.dns.lookup_count(),
-        3,
-        "only the missing domain is looked up again"
+        5,
+        "the refusal and the half-known result are looked up again, the clean one is not"
     );
+
+    app.cleanup().await;
+}
+
+#[tokio::test]
+async fn unknown_facts_never_refuse_or_make_the_throwaway_shape() {
+    let app = app().await;
+    // The throwaway shape except that the address queries failed: unknown, so allow.
+    app.dns.set(
+        "shape-unknown.example",
+        StubAnswer::Records(MailRecords {
+            has_address: None,
+            ..throwaway_records("shape-unknown.example")
+        }),
+    );
+    // No MX, and whether the domain has an address record is unknown (A SERVFAIL, AAAA no data).
+    app.dns.set(
+        "no-mx-unknown.example",
+        StubAnswer::Records(MailRecords {
+            mx_hosts: Some(vec![]),
+            mx_count: 0,
+            mx_resolves: Some(false),
+            has_address: None,
+            ..healthy_records("no-mx-unknown.example")
+        }),
+    );
+    // MX hosts whose resolution is unknown (more than five, the first five failed).
+    app.dns.set(
+        "mx-unknown.example",
+        StubAnswer::Records(MailRecords {
+            mx_resolves: None,
+            ..healthy_records("mx-unknown.example")
+        }),
+    );
+
+    for domain in [
+        "shape-unknown.example",
+        "no-mx-unknown.example",
+        "mx-unknown.example",
+    ] {
+        assert_verdict(
+            &app.check(&format!("x@{domain}"), "signup").await,
+            "allow",
+            &["domain_unknown"],
+        );
+    }
 
     app.cleanup().await;
 }

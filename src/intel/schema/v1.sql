@@ -83,15 +83,21 @@ CREATE TABLE IF NOT EXISTS intel_sender_daily (
 CREATE INDEX IF NOT EXISTS intel_sender_daily_day_idx ON intel_sender_daily (day);
 
 -- Cache of successful mail-record lookups, refreshed after a day.
+-- Cache of mail-record facts. A NULL boolean is an unknown fact; mx_known / spf_known false
+-- mean that query failed. At most 5 MX names and 512 characters of SPF are kept.
 CREATE TABLE IF NOT EXISTS intel_domain_dns (
     domain text PRIMARY KEY,
     checked_at timestamptz NOT NULL,
-    domain_exists boolean NOT NULL,
-    mx_hosts text[] NOT NULL,
+    last_read_at timestamptz NOT NULL,
+    domain_exists boolean,
+    mx_known boolean NOT NULL,
+    mx_hosts text[] NOT NULL CHECK (cardinality(mx_hosts) <= 5),
+    mx_count integer NOT NULL CHECK (mx_count >= 0),
     null_mx boolean NOT NULL,
-    mx_resolves boolean NOT NULL,
-    has_address boolean NOT NULL,
-    spf text
+    mx_resolves boolean,
+    has_address boolean,
+    spf_known boolean NOT NULL,
+    spf text CHECK (char_length(spf) <= 512)
 );
 
 -- One row per sender domain and UTC day on which its rates crossed a threshold.
@@ -132,5 +138,3 @@ ALTER TABLE intel_facts ADD CONSTRAINT intel_facts_signal_check CHECK (
 
 CREATE INDEX IF NOT EXISTS intel_addresses_last_event_idx ON intel_addresses (last_event_at);
 
-ALTER TABLE intel_domain_dns
-    ADD COLUMN IF NOT EXISTS last_read_at timestamptz NOT NULL DEFAULT now();

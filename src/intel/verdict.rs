@@ -126,11 +126,15 @@ pub fn reasons(evidence: &Evidence) -> Vec<Reason> {
             DnsOutcome::Skipped => {}
             DnsOutcome::Unknown => reasons.push(Reason::DomainUnknown),
             DnsOutcome::Known(assessment) => {
-                if assessment.cannot_receive {
+                // Only known facts refuse or mark the shape; an unknown one says so.
+                if assessment.receives == Some(false) {
                     reasons.push(Reason::DomainNoMail);
                 }
-                if assessment.throwaway_pattern {
+                if assessment.throwaway == Some(true) {
                     reasons.push(Reason::DomainThrowawayPattern);
+                }
+                if assessment.receives.is_none() || assessment.throwaway.is_none() {
+                    reasons.push(Reason::DomainUnknown);
                 }
             }
         }
@@ -189,8 +193,8 @@ mod tests {
         listed: false,
         learned_state: DomainState::Ok,
         dns: DnsOutcome::Known(MailAssessment {
-            cannot_receive: false,
-            throwaway_pattern: false,
+            receives: Some(true),
+            throwaway: Some(false),
         }),
     };
 
@@ -235,8 +239,8 @@ mod tests {
             listed: true,
             learned_state: DomainState::Suspect,
             dns: DnsOutcome::Known(MailAssessment {
-                cannot_receive: false,
-                throwaway_pattern: true,
+                receives: Some(true),
+                throwaway: Some(true),
             }),
             ..CLEAN
         };

@@ -18,10 +18,10 @@ use time::OffsetDateTime;
 pub const MAX_INPUT_ADDRESS_LEN: usize = 320;
 /// Limit for everything after authentication, so the call answers within 3 seconds.
 pub const CHECK_TIME_LIMIT: Duration = Duration::from_millis(2_700);
-/// Successful mail-record lookups are reused for a day...
+/// A clean positive lookup (the domain receives mail, every fact known) is reused for a day...
 pub const DNS_CACHE_TTL: time::Duration = time::Duration::days(1);
-/// ...except "this domain does not exist" (NXDOMAIN), which may change soon after.
-pub const DNS_MISSING_DOMAIN_CACHE_TTL: time::Duration = time::Duration::hours(1);
+/// ...one that leads to a refusal (`domain_no_mail`) or holds an unknown fact, for 15 minutes.
+pub const DNS_SHORT_CACHE_TTL: time::Duration = time::Duration::minutes(15);
 /// A cache row's `last_read_at` is refreshed at most this often (pruning works in days).
 pub const DNS_READ_TOUCH_INTERVAL: time::Duration = time::Duration::days(1);
 
@@ -170,7 +170,7 @@ async fn resolve_dns(
 ) -> (DnsOutcome, &'static str) {
     let now = OffsetDateTime::now_utc();
     if let Some(cached) = cached
-        && now - cached.checked_at < cache_ttl(&cached.records)
+        && now - cached.checked_at < cache_ttl(domain, &cached.records)
     {
         if now - cached.last_read_at >= DNS_READ_TOUCH_INTERVAL
             && let Err(error) = store::touch_dns(&intel.pool, domain, now).await
@@ -220,11 +220,11 @@ fn invalid(purpose: Purpose, domain: String, listed: bool) -> CheckOutcome {
     }
 }
 
-fn cache_ttl(records: &MailRecords) -> time::Duration {
-    if records.domain_exists {
+pub fn cache_ttl(domain: &str, records: &MailRecords) -> time::Duration {
+    if assess(domain, records).receives == Some(true) && !records.has_unknown() {
         DNS_CACHE_TTL
     } else {
-        DNS_MISSING_DOMAIN_CACHE_TTL
+        DNS_SHORT_CACHE_TTL
     }
 }
 

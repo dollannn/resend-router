@@ -4,7 +4,7 @@
 
 use super::{
     address::{AddressHasher, parse_recipient},
-    dns::MailRecords,
+    dns::{MAX_MX_HOSTS_STORED, MAX_SPF_STORED, MailRecords},
     event::{IntelEvent, Signal},
     learning::{AddressRecord, AddressState, DomainRecord, ManualAction, effective_domain_state},
     lists::lists,
@@ -459,15 +459,19 @@ pub struct CachedDns {
     pub records: MailRecords,
 }
 
+/// `mx_known` / `spf_known` false means the query failed; NULL booleans are unknown facts.
 #[derive(Debug, FromRow)]
 struct DnsRow {
     checked_at: OffsetDateTime,
     last_read_at: OffsetDateTime,
-    domain_exists: bool,
+    domain_exists: Option<bool>,
+    mx_known: bool,
     mx_hosts: Vec<String>,
+    mx_count: i32,
     null_mx: bool,
-    mx_resolves: bool,
-    has_address: bool,
+    mx_resolves: Option<bool>,
+    has_address: Option<bool>,
+    spf_known: bool,
     spf: Option<String>,
 }
 
@@ -498,8 +502,8 @@ pub async fn load_evidence(
 
     let dns = sqlx::query_as::<_, DnsRow>(
         r#"
-        SELECT checked_at, last_read_at, domain_exists, mx_hosts, null_mx, mx_resolves,
-               has_address, spf
+        SELECT checked_at, last_read_at, domain_exists, mx_known, mx_hosts, mx_count, null_mx,
+               mx_resolves, has_address, spf_known, spf
         FROM intel_domain_dns
         WHERE domain = $1
         "#,
@@ -512,11 +516,12 @@ pub async fn load_evidence(
         last_read_at: row.last_read_at,
         records: MailRecords {
             domain_exists: row.domain_exists,
-            mx_hosts: row.mx_hosts,
+            mx_hosts: row.mx_known.then_some(row.mx_hosts),
+            mx_count: usize::try_from(row.mx_count).unwrap_or(0),
             null_mx: row.null_mx,
             mx_resolves: row.mx_resolves,
             has_address: row.has_address,
-            spf: row.spf,
+            spf: row.spf_known.then_some(row.spf),
         },
     });
 
@@ -537,28 +542,48 @@ pub async fn save_dns(
     sqlx::query(
         r#"
         INSERT INTO intel_domain_dns (
-            domain, checked_at, last_read_at, domain_exists, mx_hosts, null_mx, mx_resolves,
-            has_address, spf
-        ) VALUES ($1, $2, $2, $3, $4, $5, $6, $7, $8)
+            domain, checked_at, last_read_at, domain_exists, mx_known, mx_hosts, mx_count,
+            null_mx, mx_resolves, has_address, spf_known, spf
+        ) VALUES ($1, $2, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
         ON CONFLICT (domain) DO UPDATE SET
             checked_at = EXCLUDED.checked_at,
             last_read_at = EXCLUDED.last_read_at,
             domain_exists = EXCLUDED.domain_exists,
+            mx_known = EXCLUDED.mx_known,
             mx_hosts = EXCLUDED.mx_hosts,
+            mx_count = EXCLUDED.mx_count,
             null_mx = EXCLUDED.null_mx,
             mx_resolves = EXCLUDED.mx_resolves,
             has_address = EXCLUDED.has_address,
+            spf_known = EXCLUDED.spf_known,
             spf = EXCLUDED.spf
         "#,
     )
     .bind(domain)
     .bind(checked_at)
     .bind(records.domain_exists)
-    .bind(&records.mx_hosts)
+    .bind(records.mx_hosts.is_some())
+    .bind(
+        records
+            .mx_hosts
+            .iter()
+            .flatten()
+            .take(MAX_MX_HOSTS_STORED)
+            .cloned()
+            .collect::<Vec<_>>(),
+    )
+    .bind(i32::try_from(records.mx_count).unwrap_or(i32::MAX))
     .bind(records.null_mx)
     .bind(records.mx_resolves)
     .bind(records.has_address)
-    .bind(records.spf.as_deref())
+    .bind(records.spf.is_some())
+    .bind(
+        records
+            .spf
+            .clone()
+            .flatten()
+            .map(|spf| spf.chars().take(MAX_SPF_STORED).collect::<String>()),
+    )
     .execute(pool)
     .await?;
 
