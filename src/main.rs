@@ -113,7 +113,7 @@ async fn build_intel(config: &Config) -> AppResult<Option<Arc<Intel>>> {
         .max_connections(intel_config.database_max_connections)
         .acquire_timeout(INTEL_ACQUIRE_TIMEOUT)
         .connect_lazy(&config.database_url)?;
-    match schema::apply(&pool).await {
+    match schema::apply_within(&pool, schema::SchemaLimits::default()).await {
         Ok(version) => tracing::info!(version, "email intelligence schema ready"),
         Err(error) => {
             tracing::error!(%error, "cannot prepare the email intelligence schema; intelligence is off");

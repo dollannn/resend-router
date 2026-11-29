@@ -652,3 +652,73 @@ async fn concurrent_recording_loses_no_update() {
     intel.pool.close().await;
     db.cleanup().await;
 }
+
+#[tokio::test]
+async fn the_schema_step_gives_up_when_another_session_holds_its_lock() {
+    use resend_router::intel::schema::{self, SCHEMA_LOCK_KEY, SchemaLimits};
+    use std::time::{Duration as StdDuration, Instant};
+
+    let db = TestDb::new().await;
+    // Another session holds the schema lock (the key is per database, so keep this short).
+    let mut holder = db.pool.acquire().await.unwrap();
+    sqlx::query("SELECT pg_advisory_lock($1)")
+        .bind(SCHEMA_LOCK_KEY)
+        .execute(&mut *holder)
+        .await
+        .unwrap();
+
+    // The lock timeout ends the wait...
+    let started = Instant::now();
+    let by_lock_timeout = schema::apply_within(
+        &db.pool,
+        SchemaLimits {
+            lock_timeout: StdDuration::from_millis(300),
+            statement_timeout: StdDuration::from_secs(5),
+            total: StdDuration::from_secs(10),
+        },
+    )
+    .await;
+    assert!(by_lock_timeout.is_err());
+    assert!(
+        started.elapsed() < StdDuration::from_secs(3),
+        "{:?}",
+        started.elapsed()
+    );
+
+    // ...and so does the overall limit, whatever the lock timeout.
+    let started = Instant::now();
+    let by_total = schema::apply_within(
+        &db.pool,
+        SchemaLimits {
+            lock_timeout: StdDuration::from_secs(60),
+            statement_timeout: StdDuration::from_secs(60),
+            total: StdDuration::from_millis(500),
+        },
+    )
+    .await;
+    let elapsed = started.elapsed();
+    assert!(by_total.unwrap_err().to_string().contains("longer than"));
+    assert!(elapsed >= StdDuration::from_millis(500) && elapsed < StdDuration::from_secs(3));
+
+    // Nothing was created while it waited.
+    assert_eq!(
+        db.count("SELECT count(*) FROM information_schema.tables WHERE table_schema = current_schema() AND table_name LIKE 'intel%'")
+            .await,
+        0
+    );
+
+    sqlx::query("SELECT pg_advisory_unlock($1)")
+        .bind(SCHEMA_LOCK_KEY)
+        .execute(&mut *holder)
+        .await
+        .unwrap();
+    drop(holder);
+    assert_eq!(
+        schema::apply_within(&db.pool, SchemaLimits::default())
+            .await
+            .unwrap(),
+        1
+    );
+
+    db.cleanup().await;
+}

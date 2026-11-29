@@ -7,17 +7,65 @@
 //! apply them once; `intel_schema_version` records the last step applied. Steps are written to be
 //! idempotent all the same. A released step is never edited: changes go in a new step.
 
-use crate::error::AppResult;
+use crate::error::{AppError, AppResult};
 use sqlx::PgPool;
+use std::time::Duration;
 
 /// Advisory lock key for schema changes ("resendi1"); distinct from the sqlx migrator's.
-const SCHEMA_LOCK_KEY: i64 = 0x7265_7365_6e64_6931;
+pub const SCHEMA_LOCK_KEY: i64 = 0x7265_7365_6e64_6931;
+
+/// Startup must not hang on the schema: these bound it. On any failure or expiry the router
+/// starts with intelligence off.
+#[derive(Debug, Clone, Copy)]
+pub struct SchemaLimits {
+    /// Postgres `lock_timeout` for the advisory lock and every lock a step takes.
+    pub lock_timeout: Duration,
+    /// Postgres `statement_timeout` for every statement.
+    pub statement_timeout: Duration,
+    /// The whole step, connecting included.
+    pub total: Duration,
+}
+
+impl Default for SchemaLimits {
+    fn default() -> Self {
+        Self {
+            lock_timeout: Duration::from_secs(5),
+            statement_timeout: Duration::from_secs(8),
+            total: Duration::from_secs(10),
+        }
+    }
+}
+
+/// [`apply`] within `limits`.
+pub async fn apply_within(pool: &PgPool, limits: SchemaLimits) -> AppResult<i32> {
+    match tokio::time::timeout(limits.total, apply_with(pool, limits)).await {
+        Ok(result) => result,
+        Err(_) => Err(AppError::config(format!(
+            "preparing the intelligence schema took longer than {} s",
+            limits.total.as_secs_f64()
+        ))),
+    }
+}
+
+/// Applies missing steps with the default limits on locks and statements (but no overall
+/// limit; see [`apply_within`]).
+pub async fn apply(pool: &PgPool) -> AppResult<i32> {
+    apply_with(pool, SchemaLimits::default()).await
+}
 
 const STEPS: &[(i32, &str)] = &[(1, include_str!("schema/v1.sql"))];
 
 /// Applies missing steps. Returns the schema version now in place.
-pub async fn apply(pool: &PgPool) -> AppResult<i32> {
+async fn apply_with(pool: &PgPool, limits: SchemaLimits) -> AppResult<i32> {
     let mut transaction = pool.begin().await?;
+    // SET takes no bind parameters; the values are our own constants.
+    sqlx::raw_sql(&format!(
+        "SET LOCAL lock_timeout = '{}ms'; SET LOCAL statement_timeout = '{}ms'",
+        limits.lock_timeout.as_millis(),
+        limits.statement_timeout.as_millis()
+    ))
+    .execute(&mut *transaction)
+    .await?;
     sqlx::query("SELECT pg_advisory_xact_lock($1)")
         .bind(SCHEMA_LOCK_KEY)
         .execute(&mut *transaction)
