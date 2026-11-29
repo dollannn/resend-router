@@ -205,7 +205,7 @@ fn optional_variables_never_stop_startup() {
                 600
             ),
             Expect::PoolDefault => {
-                assert_eq!(config.intel.as_ref().unwrap().database_max_connections, 3)
+                assert_eq!(config.intel.as_ref().unwrap().database_max_connections, 6)
             }
         }
     }

@@ -74,7 +74,7 @@ Optional variables added with email intelligence and retention. Leaving all of t
 | `INTEL_CLIENTS_JSON` | `[]` | Clients of `/v1/*`: `[{"name": "stable", "token_sha256": "<64 hex>"}]`. Requires `INTEL_HASH_KEY`. |
 | `ALERT_WEBHOOK_URL` | unset | Where sending-health alerts are POSTed. Requires `INTEL_HASH_KEY`. |
 | `INTEL_CHECK_RATE_LIMIT_PER_MINUTE` | `600` | Requests per client per minute on `/v1/*`; more get `429`. |
-| `INTEL_DATABASE_MAX_CONNECTIONS` | `3` | Intelligence uses a pool of its own so it cannot take routing's connections. |
+| `INTEL_DATABASE_MAX_CONNECTIONS` | `6` | Intelligence uses a pool of its own so it cannot take routing's connections; the recorder (up to four events at once), the maintenance task and the checks share it. |
 | `EVENT_RETENTION_DAYS` | unset (off) | Delete routed events this many days after their deliveries finished. Recommended: `30`. |
 
 A wrong value in any of these never stops the router: it logs one `error` naming the variable (never its value) and starts with that feature off, or with the default for the two numbers. (A short or blank key, malformed clients JSON, `INTEL_CLIENTS_JSON` or `ALERT_WEBHOOK_URL` without the key, a URL that is not http(s), a bad number.) Only the variables the router needed before still stop startup. If the DNS resolver cannot be built, mail-record checks are off (`domain_unknown`); if the intelligence tables cannot be prepared, intelligence is off.

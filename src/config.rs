@@ -105,6 +105,9 @@ struct RawIntelClient {
 }
 
 const MIN_INTEL_HASH_KEY_LEN: usize = 32;
+/// The recorder (up to four events at once), the maintenance task and the checks share the
+/// intelligence pool.
+pub const DEFAULT_INTEL_DATABASE_MAX_CONNECTIONS: u32 = 6;
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 pub struct DestinationConfig {
@@ -443,7 +446,7 @@ fn parse_intel_config(vars: Lookup<'_>, problems: &mut Vec<ConfigProblem>) -> Op
             vars,
             problems,
             "INTEL_DATABASE_MAX_CONNECTIONS",
-            3,
+            DEFAULT_INTEL_DATABASE_MAX_CONNECTIONS,
         ),
     })
 }
