@@ -522,10 +522,10 @@ async fn intel_schema_is_applied_once_and_is_idempotent() {
 
     let first = resend_router::intel::schema::apply(&db.pool).await.unwrap();
     let second = resend_router::intel::schema::apply(&db.pool).await.unwrap();
-    assert_eq!((first, second), (2, 2));
+    assert_eq!((first, second), (3, 3));
     assert_eq!(
         db.count("SELECT count(*) FROM intel_schema_version").await,
-        2
+        3
     );
 
     // Concurrent instances: the advisory lock serialises them.
@@ -534,7 +534,7 @@ async fn intel_schema_is_applied_once_and_is_idempotent() {
         resend_router::intel::schema::apply(&pool),
         resend_router::intel::schema::apply(&pool)
     );
-    assert_eq!((a.unwrap(), b.unwrap()), (2, 2));
+    assert_eq!((a.unwrap(), b.unwrap()), (3, 3));
 
     // The sqlx migrator still knows only the routing migration.
     assert_eq!(db.count("SELECT count(*) FROM _sqlx_migrations").await, 1);
@@ -546,15 +546,16 @@ async fn intel_schema_is_applied_once_and_is_idempotent() {
         .unwrap();
     assert_eq!(
         resend_router::intel::schema::apply(&db.pool).await.unwrap(),
-        2
+        3
     );
 
     db.cleanup().await;
 }
 
-/// Round 5: a database at step 1 (the deployed build) gains step 2, which only adds tables.
+/// Rounds 5 and 6: a database at step 1 (the deployed build) gains steps 2 and 3, which only
+/// add tables.
 #[tokio::test]
-async fn step_2_only_adds_tables_to_a_step_1_database() {
+async fn later_steps_only_add_tables_to_a_step_1_database() {
     let db = TestDb::new().await;
     let columns = |db: &TestDb| {
         let pool = db.pool.clone();
@@ -564,7 +565,7 @@ async fn step_2_only_adds_tables_to_a_step_1_database() {
                 SELECT table_name || '.' || column_name || ':' || data_type
                 FROM information_schema.columns
                 WHERE table_schema = current_schema() AND table_name LIKE 'intel%'
-                  AND table_name NOT IN ('intel_forgotten_facts', 'intel_audit')
+                  AND table_name NOT IN ('intel_forgotten_facts', 'intel_audit', 'intel_key_check')
                 ORDER BY 1
                 "#,
             )
@@ -589,10 +590,10 @@ async fn step_2_only_adds_tables_to_a_step_1_database() {
 
     assert_eq!(
         resend_router::intel::schema::apply(&db.pool).await.unwrap(),
-        2
+        3
     );
     assert_eq!(columns(&db).await, before, "no step 1 table changed");
-    for table in ["intel_forgotten_facts", "intel_audit"] {
+    for table in ["intel_forgotten_facts", "intel_audit", "intel_key_check"] {
         assert_eq!(
             db.count(&format!(
                 "SELECT count(*) FROM information_schema.tables WHERE table_schema = current_schema() AND table_name = '{table}'"
@@ -772,7 +773,7 @@ async fn the_schema_step_gives_up_when_another_session_holds_its_lock() {
         schema::apply_within(&db.pool, SchemaLimits::default())
             .await
             .unwrap(),
-        2
+        3
     );
 
     db.cleanup().await;
@@ -806,5 +807,51 @@ async fn event_retention_waits_for_a_backfill_that_really_finished() {
     assert!(event_retention_allowed(&db.pool, true, false).await);
 
     intel.pool.close().await;
+    db.cleanup().await;
+}
+
+/// Round 6, S10: a different INTEL_HASH_KEY is noticed.
+#[tokio::test]
+async fn the_hash_key_is_compared_with_its_stored_check_value() {
+    use resend_router::intel::keycheck::{self, KeyCheck};
+    let db = TestDb::new().await.with_intel_schema().await;
+    let key = b"made-up-intel-hash-key-0123456789abcdef";
+    let other = b"made-up-other-intel-hash-key-0123456789";
+
+    // An operator command never records the first value.
+    assert_eq!(
+        keycheck::compare(&db.pool, key).await.unwrap(),
+        KeyCheck::Missing
+    );
+    assert_eq!(db.count("SELECT count(*) FROM intel_key_check").await, 0);
+
+    assert_eq!(
+        keycheck::verify_or_record(&db.pool, key).await.unwrap(),
+        KeyCheck::Recorded
+    );
+    assert_eq!(
+        keycheck::verify_or_record(&db.pool, key).await.unwrap(),
+        KeyCheck::Matches
+    );
+    assert_eq!(
+        keycheck::compare(&db.pool, key).await.unwrap(),
+        KeyCheck::Matches
+    );
+    assert_eq!(
+        keycheck::verify_or_record(&db.pool, other).await.unwrap(),
+        KeyCheck::Mismatch
+    );
+    assert_eq!(
+        keycheck::compare(&db.pool, other).await.unwrap(),
+        KeyCheck::Mismatch
+    );
+    // The stored value is the truncated check value, never the key.
+    let stored = sqlx::query_scalar::<_, String>("SELECT check_value FROM intel_key_check")
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(stored, keycheck::check_value(key));
+    assert_eq!(stored.len(), 16);
+
     db.cleanup().await;
 }

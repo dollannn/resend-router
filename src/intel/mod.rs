@@ -12,6 +12,7 @@ pub mod event;
 pub mod forget;
 pub mod health;
 pub mod http;
+pub mod keycheck;
 pub mod learning;
 pub mod lists;
 pub mod lookup;

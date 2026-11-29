@@ -73,7 +73,7 @@ Optional variables added with email intelligence and retention. Leaving all of t
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `INTEL_HASH_KEY` | unset (off) | Turns on email intelligence. Key for HMAC-SHA256 of recipient addresses, at least 32 characters after surrounding whitespace is trimmed (as it is for the token digests). Never change it once set: hashes made under another key match nothing. |
+| `INTEL_HASH_KEY` | unset (off) | Turns on email intelligence. Key for HMAC-SHA256 of recipient addresses, at least 32 characters after surrounding whitespace is trimmed (as it is for the token digests). Never change it once set: hashes made under another key match nothing. The first start with intelligence on stores a check value made with the key (`intel_key_check`, 16 hex characters of an HMAC of a fixed text); a later start with a different key logs one `error` and runs with intelligence off (routing is unaffected), and an operator command refuses with exit code 1. |
 | `INTEL_CLIENTS_JSON` | `[]` | Clients of `/v1/*`: `[{"name": "stable", "token_sha256": "<64 hex>"}]`. Requires `INTEL_HASH_KEY`. |
 | `ALERT_WEBHOOK_URL` | unset | Where sending-health alerts are POSTed. Requires `INTEL_HASH_KEY`. |
 | `INTEL_CHECK_RATE_LIMIT_PER_MINUTE` | `600` | Requests per client per minute on `/v1/*`; more get `429`. |

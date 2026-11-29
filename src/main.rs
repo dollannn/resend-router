@@ -6,6 +6,7 @@ use resend_router::{
     intel::{
         Intel,
         dns::{HickoryMailDns, MailDns, NoDns},
+        keycheck::{self, KeyCheck},
         lists::lists,
         recorder::Recorder,
         schema,
@@ -21,6 +22,8 @@ static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
 
 /// The intelligence pool gives up quickly rather than queueing behind a busy database.
 const INTEL_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(2);
+/// Limit for comparing the hash key with its stored check value at start.
+const KEY_CHECK_TIME_LIMIT: Duration = Duration::from_secs(5);
 
 #[tokio::main]
 async fn main() -> AppResult<()> {
@@ -129,6 +132,34 @@ async fn build_intel(config: &Config) -> AppResult<Option<Arc<Intel>>> {
         Ok(version) => tracing::info!(version, "email intelligence schema ready"),
         Err(error) => {
             tracing::error!(%error, "cannot prepare the email intelligence schema; intelligence is off");
+            return Ok(None);
+        }
+    }
+    // A different key makes every stored digest miss without an error: refuse to run with one.
+    match tokio::time::timeout(
+        KEY_CHECK_TIME_LIMIT,
+        keycheck::verify_or_record(&pool, &intel_config.hash_key),
+    )
+    .await
+    {
+        Ok(Ok(KeyCheck::Matches)) => {}
+        Ok(Ok(KeyCheck::Recorded)) => {
+            tracing::info!("recorded the check value of INTEL_HASH_KEY; later starts compare it")
+        }
+        Ok(Ok(KeyCheck::Mismatch | KeyCheck::Missing)) => {
+            tracing::error!(
+                "INTEL_HASH_KEY is not the key the stored intelligence data was made with (its check value differs); intelligence is off, routing is unaffected"
+            );
+            return Ok(None);
+        }
+        Ok(Err(error)) => {
+            tracing::error!(%error, "cannot check INTEL_HASH_KEY against its stored check value; intelligence is off");
+            return Ok(None);
+        }
+        Err(_) => {
+            tracing::error!(
+                "checking INTEL_HASH_KEY against its stored check value took too long; intelligence is off"
+            );
             return Ok(None);
         }
     }

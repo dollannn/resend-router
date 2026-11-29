@@ -16,6 +16,7 @@ use crate::{
     intel::{
         address::{AddressHasher, NormalizedAddress, parse_address},
         forget::{self, ForgetCounts, Reason},
+        keycheck::{self, KeyCheck},
         schema,
     },
 };
@@ -236,6 +237,27 @@ async fn execute(command: Command, address: Option<NormalizedAddress>) -> Result
     schema::apply_within(&pool, schema::SchemaLimits::default())
         .await
         .map_err(|error| format!("cannot prepare the intelligence schema: {error}"))?;
+    // With another key every digest would miss and the forget would "hold nothing".
+    match keycheck::compare(&pool, &intel.hash_key)
+        .await
+        .map_err(|error| format!("cannot read the hash key's check value: {error}"))?
+    {
+        KeyCheck::Matches => {}
+        KeyCheck::Mismatch => {
+            pool.close().await;
+            return Err(
+                "INTEL_HASH_KEY in this session is not the key the stored data was made with (its check value differs); nothing was changed"
+                    .to_string(),
+            );
+        }
+        KeyCheck::Missing | KeyCheck::Recorded => {
+            pool.close().await;
+            return Err(
+                "no check value of INTEL_HASH_KEY is stored yet: start the service with intelligence on once first; nothing was changed"
+                    .to_string(),
+            );
+        }
+    }
     let now = OffsetDateTime::now_utc();
 
     let result = match command {

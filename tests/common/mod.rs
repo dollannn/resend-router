@@ -333,7 +333,16 @@ pub async fn spawn_app(options: AppOptions) -> TestApp {
         Some(intel_config) => {
             let pool = match options.intel_pool {
                 Some(pool) => pool,
-                None => db.extra_pool(3).await,
+                None => {
+                    // As the service's start does.
+                    resend_router::intel::keycheck::verify_or_record(
+                        &db.pool,
+                        &intel_config.hash_key,
+                    )
+                    .await
+                    .unwrap();
+                    db.extra_pool(3).await
+                }
             };
             Some(Arc::new(Intel::new(
                 intel_config,
