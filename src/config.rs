@@ -334,6 +334,7 @@ pub fn parse_intel_clients(raw: &str) -> Result<Vec<IntelClientConfig>, String> 
     Ok(clients)
 }
 
+/// Surrounding whitespace is trimmed, like the key's.
 fn decode_sha256_hex(input: &str) -> Option<[u8; 32]> {
     let input = input.trim();
     if input.len() != 64 {
@@ -378,12 +379,14 @@ fn parse_intel_config(vars: Lookup<'_>, problems: &mut Vec<ConfigProblem>) -> Op
         }
     };
 
-    let hash_key = match hash_key {
+    // A value piped in on standard input ends in a newline: surrounding whitespace is not part
+    // of the key, and the length rule applies after trimming.
+    let hash_key = match hash_key.map(|key| key.trim().to_string()) {
         None => {
             off_without_key(problems);
             return None;
         }
-        Some(key) if key.trim().is_empty() => {
+        Some(key) if key.is_empty() => {
             problem(
                 problems,
                 "INTEL_HASH_KEY",

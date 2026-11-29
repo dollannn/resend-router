@@ -210,6 +210,33 @@ fn optional_variables_never_stop_startup() {
         }
     }
 
+    // N8: surrounding whitespace (a value piped in ends in a newline) is trimmed from the key
+    // and the token digests before use, and the length rule applies after trimming.
+    let padded_key = format!("  {KEY}\n");
+    let padded_clients = CLIENTS.replace(
+        "\"9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08\"",
+        "\" 9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08\\n\"",
+    );
+    assert_ne!(padded_clients, CLIENTS);
+    let (config, problems) = load(&[
+        ("INTEL_HASH_KEY", &padded_key),
+        ("INTEL_CLIENTS_JSON", &padded_clients),
+    ]);
+    assert!(problems.is_empty(), "{problems:?}");
+    let intel = config.intel.as_ref().unwrap();
+    assert_eq!(intel.hash_key, KEY.as_bytes(), "the key is trimmed");
+    assert_eq!(intel.clients.len(), 1, "the digest is trimmed");
+    assert_eq!(intel.clients[0].token_sha256[0], 0x9f);
+
+    // 31 characters padded with whitespace to more than 32 is still too short.
+    let short_padded = format!("   {}  \n", &KEY[..31]);
+    assert!(short_padded.len() >= 32);
+    let (config, problems) = load(&[("INTEL_HASH_KEY", &short_padded)]);
+    assert!(config.intel.is_none());
+    assert_eq!(problems.len(), 1);
+    assert_eq!(problems[0].variable, "INTEL_HASH_KEY");
+    assert!(problems[0].problem.contains("shorter than 32"));
+
     // The variables the router needed before still stop startup.
     // SAFETY: as above.
     unsafe { std::env::remove_var("DATABASE_URL") };
