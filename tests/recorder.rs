@@ -10,7 +10,7 @@ use std::{
     },
     time::Duration,
 };
-use tokio::sync::{Notify, watch};
+use tokio::sync::{Barrier, Notify, watch};
 
 fn headers(svix_id: &str) -> HeaderMap {
     let mut headers = HeaderMap::new();
@@ -41,6 +41,7 @@ async fn a_full_queue_drops_and_counts_without_waiting() {
         record,
         RecorderOptions {
             capacity: 1,
+            concurrency: 1,
             drain_time: Duration::from_millis(100),
         },
         shutdown_rx,
@@ -110,6 +111,7 @@ async fn shutdown_drains_then_stops_within_the_drain_time() {
         record,
         RecorderOptions {
             capacity: 16,
+            concurrency: 1,
             drain_time: Duration::from_millis(300),
         },
         shutdown_rx,
@@ -138,4 +140,75 @@ async fn an_event_without_svix_id_is_not_queued() {
     assert!(!recorder.submit(&HeaderMap::new(), &body()));
     assert_eq!(recorder.pending(), 0);
     assert_eq!(recorder.dropped(), 0);
+}
+
+#[tokio::test]
+async fn records_up_to_four_events_at_once_and_no_more() {
+    // Four jobs that each wait for the other three: only concurrent recording finishes them.
+    let barrier = Arc::new(Barrier::new(4));
+    let running = Arc::new(AtomicUsize::new(0));
+    let most = Arc::new(AtomicUsize::new(0));
+    let record: RecordFn = {
+        let (barrier, running, most) = (
+            Arc::clone(&barrier),
+            Arc::clone(&running),
+            Arc::clone(&most),
+        );
+        Arc::new(move |job: Job| {
+            let (barrier, running, most) = (
+                Arc::clone(&barrier),
+                Arc::clone(&running),
+                Arc::clone(&most),
+            );
+            Box::pin(async move {
+                let now = running.fetch_add(1, Ordering::SeqCst) + 1;
+                most.fetch_max(now, Ordering::SeqCst);
+                if job.svix_id.starts_with("msg_barrier") {
+                    barrier.wait().await;
+                } else {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                running.fetch_sub(1, Ordering::SeqCst);
+            })
+        })
+    };
+    let (_shutdown, shutdown_rx) = watch::channel(false);
+    let (recorder, _task) = Recorder::spawn_with(record, RecorderOptions::default(), shutdown_rx);
+    assert_eq!(RecorderOptions::default().concurrency, 4);
+
+    for index in 0..4 {
+        assert!(recorder.submit(&headers(&format!("msg_barrier_{index}")), &body()));
+    }
+    for index in 0..20 {
+        assert!(recorder.submit(&headers(&format!("msg_sleep_{index}")), &body()));
+    }
+    assert!(
+        recorder.wait_idle(Duration::from_secs(5)).await,
+        "four at once"
+    );
+    assert_eq!(most.load(Ordering::SeqCst), 4, "never more than four");
+}
+
+#[tokio::test]
+async fn the_default_queue_holds_8192_events() {
+    let release = Arc::new(Notify::new());
+    let record: RecordFn = {
+        let release = Arc::clone(&release);
+        Arc::new(move |_job: Job| {
+            let release = Arc::clone(&release);
+            Box::pin(async move { release.notified().await })
+        })
+    };
+    let (_shutdown, shutdown_rx) = watch::channel(false);
+    let (recorder, _task) = Recorder::spawn_with(record, RecorderOptions::default(), shutdown_rx);
+
+    let mut accepted = 0;
+    for index in 0..9_000 {
+        if recorder.submit(&headers(&format!("msg_{index}")), &body()) {
+            accepted += 1;
+        }
+    }
+    // The queue, plus the four already taken (or about to be) by the task.
+    assert!((8_192..=8_196).contains(&accepted), "{accepted}");
+    assert_eq!(recorder.dropped(), 9_000 - accepted);
 }

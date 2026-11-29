@@ -87,6 +87,16 @@ pub struct SendingHealth {
     pub sender_domains: Vec<SenderHealth>,
     /// Recipient domains whose learned state is `suspect` or `blocked`.
     pub learned_domains: Vec<LearnedDomain>,
+    /// This process's recording queue.
+    pub recording: RecordingStats,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize)]
+pub struct RecordingStats {
+    /// Events whose fact was dropped because the queue was full, since this process started.
+    pub dropped_since_start: u64,
+    /// Events queued or being recorded right now.
+    pub pending: usize,
 }
 
 #[derive(Debug, Clone, Serialize, FromRow)]
@@ -194,7 +204,11 @@ async fn last_day_counts(pool: &PgPool, now: OffsetDateTime) -> AppResult<Vec<Co
     .await?)
 }
 
-pub async fn sending_health(pool: &PgPool, now: OffsetDateTime) -> AppResult<SendingHealth> {
+pub async fn sending_health(
+    pool: &PgPool,
+    now: OffsetDateTime,
+    recording: RecordingStats,
+) -> AppResult<SendingHealth> {
     let mut domains: BTreeMap<String, SenderHealth> = BTreeMap::new();
     let blank = |domain: &str| SenderHealth {
         sender_domain: domain.to_string(),
@@ -220,6 +234,7 @@ pub async fn sending_health(pool: &PgPool, now: OffsetDateTime) -> AppResult<Sen
         thresholds: THRESHOLDS,
         sender_domains: domains.into_values().collect(),
         learned_domains: learned_domains(pool, now).await?,
+        recording,
     })
 }
 

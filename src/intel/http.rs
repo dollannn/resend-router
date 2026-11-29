@@ -119,7 +119,15 @@ async fn sending_health(
     Extension(Client(client)): Extension<Client>,
 ) -> Result<Json<health::SendingHealth>, AppError> {
     let intel = intel(&state)?;
-    let report = health::sending_health(&intel.pool, OffsetDateTime::now_utc()).await?;
+    let recording = state
+        .recorder
+        .as_ref()
+        .map(|recorder| health::RecordingStats {
+            dropped_since_start: recorder.dropped(),
+            pending: recorder.pending(),
+        })
+        .unwrap_or_default();
+    let report = health::sending_health(&intel.pool, OffsetDateTime::now_utc(), recording).await?;
     tracing::info!(
         client = %client,
         sender_domains = report.sender_domains.len(),

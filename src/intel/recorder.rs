@@ -1,8 +1,11 @@
 //! Recording happens off the webhook path. The handler hands each verified event to a bounded
-//! in-memory queue without waiting and answers at once; one background task records them in
-//! order. When the queue is full the event's fact is dropped and counted, with at most one
-//! `warn` a minute. A panic while recording is contained and the task carries on. On shutdown
-//! the task keeps recording for up to `DRAIN_TIME`, then stops.
+//! in-memory queue without waiting and answers at once; one background task records up to
+//! `CONCURRENCY` events at a time (address state does not depend on the order events are
+//! recorded in, and every transaction takes its row locks in the same order: fact, address,
+//! domain, sender day). When the queue is full the event's fact is dropped and counted, with at
+//! most one `warn` a minute; the count is in `GET /v1/health/sending`. A panic while recording
+//! is contained and the task carries on. On shutdown the task keeps recording for up to
+//! `DRAIN_TIME`, then stops.
 
 use super::Intel;
 use axum::http::HeaderMap;
@@ -19,12 +22,14 @@ use std::{
 use time::OffsetDateTime;
 use tokio::{
     sync::{mpsc, watch},
-    task::JoinHandle,
+    task::{JoinHandle, JoinSet},
     time::Instant,
 };
 
 /// Events waiting to be recorded, at most.
-pub const QUEUE_CAPACITY: usize = 1_024;
+pub const QUEUE_CAPACITY: usize = 8_192;
+/// Events being recorded at the same time, at most.
+pub const CONCURRENCY: usize = 4;
 /// How long the task keeps recording after shutdown starts.
 pub const DRAIN_TIME: Duration = Duration::from_secs(5);
 /// At most one `warn` about dropped facts per this interval.
@@ -43,6 +48,7 @@ pub type RecordFn = Arc<dyn Fn(Job) -> Pin<Box<dyn Future<Output = ()> + Send>> 
 #[derive(Debug, Clone, Copy)]
 pub struct RecorderOptions {
     pub capacity: usize,
+    pub concurrency: usize,
     pub drain_time: Duration,
 }
 
@@ -50,6 +56,7 @@ impl Default for RecorderOptions {
     fn default() -> Self {
         Self {
             capacity: QUEUE_CAPACITY,
+            concurrency: CONCURRENCY,
             drain_time: DRAIN_TIME,
         }
     }
@@ -161,54 +168,46 @@ async fn run(
     options: RecorderOptions,
     mut shutdown: watch::Receiver<bool>,
 ) {
+    let concurrency = options.concurrency.max(1);
+    // Each event is recorded in a task of its own, so a panic is contained to that event.
+    let mut in_flight = JoinSet::new();
     let mut drain_until: Option<Instant> = None;
+    let mut queue_closed = false;
 
     loop {
-        let job = tokio::select! {
-            // Shutdown is noticed before the next job is taken.
+        if queue_closed && in_flight.is_empty() {
+            break;
+        }
+
+        tokio::select! {
+            // Shutdown is noticed before anything else; then the drain time bounds everything,
+            // including events already in flight.
             biased;
             changed = shutdown.changed(), if drain_until.is_none() => {
                 if changed.is_err() || *shutdown.borrow() {
                     drain_until = Some(Instant::now() + options.drain_time);
                 }
-                continue;
             }
             _ = tokio::time::sleep_until(drain_until.unwrap_or_else(Instant::now)), if drain_until.is_some() => {
                 stop_warning(&stats);
                 break;
             }
-            job = receiver.recv() => match job {
-                Some(job) => job,
-                None => break,
-            },
-        };
-
-        // Its own task, so that a panic is contained to this one event. Once shutdown has
-        // started, the wait for it is bounded by the drain time.
-        let mut task = tokio::spawn(record(job));
-        let outcome = loop {
-            match drain_until {
-                None => tokio::select! {
-                    outcome = &mut task => break Some(outcome),
-                    changed = shutdown.changed() => {
-                        if changed.is_err() || *shutdown.borrow() {
-                            drain_until = Some(Instant::now() + options.drain_time);
-                        }
-                    }
-                },
-                Some(until) => break tokio::time::timeout_at(until, &mut task).await.ok(),
+            Some(outcome) = in_flight.join_next(), if !in_flight.is_empty() => {
+                stats.pending.fetch_sub(1, Ordering::SeqCst);
+                if let Err(error) = outcome {
+                    tracing::error!(%error, "recording an email intelligence fact panicked; carrying on");
+                }
             }
-        };
-
-        let Some(outcome) = outcome else {
-            stop_warning(&stats);
-            break;
-        };
-        stats.pending.fetch_sub(1, Ordering::SeqCst);
-        if let Err(error) = outcome {
-            tracing::error!(%error, "recording an email intelligence fact panicked; carrying on");
+            job = receiver.recv(), if !queue_closed && in_flight.len() < concurrency => match job {
+                Some(job) => {
+                    in_flight.spawn(record(job));
+                }
+                None => queue_closed = true,
+            },
         }
     }
+    // Leaving the loop drops `in_flight`, which aborts what is still running (only at the end
+    // of the drain time).
 }
 
 fn stop_warning(stats: &Stats) {

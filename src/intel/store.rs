@@ -128,11 +128,19 @@ pub async fn record_event(
 
     if let (Some(hash), Some(domain)) = (&recipient_hash, &recipient_domain) {
         let new_address = update_address(&mut transaction, hash, domain, signal, at).await?;
-        update_domain(&mut transaction, domain, signal, at, new_address).await?;
-        // No DNS lookup here: the shape comes from the cache, if it is fresh.
-        let now = OffsetDateTime::now_utc();
-        let throwaway = fresh_throwaway_shape(&mut transaction, domain, now).await?;
-        refresh_learned_state(&mut transaction, domain, now, throwaway).await?;
+        let (delivered, stored) =
+            update_domain(&mut transaction, domain, signal, at, new_address).await?;
+        // Only a hard bounce, or a delivery to a domain with a learned state, can change the
+        // learned state; other events skip the learning queries. No DNS lookup here: the shape
+        // comes from the cache, if it is fresh.
+        let may_change = signal == Signal::HardBounce
+            || (signal == Signal::Delivered && stored != DomainState::Ok);
+        if may_change {
+            let now = OffsetDateTime::now_utc();
+            let throwaway = fresh_throwaway_shape(&mut transaction, domain, now).await?;
+            settle_learned_state(&mut transaction, domain, now, throwaway, delivered, stored)
+                .await?;
+        }
     }
 
     if let Some(sender_domain) = &event.sender_domain {
@@ -157,6 +165,13 @@ struct AddressRow {
     suppressions: i64,
     last_suppressed_at: Option<OffsetDateTime>,
     state: String,
+}
+
+#[derive(Debug, FromRow)]
+struct UpsertedAddress {
+    #[sqlx(flatten)]
+    row: AddressRow,
+    inserted: bool,
 }
 
 impl From<AddressRow> for AddressRecord {
@@ -190,29 +205,24 @@ async fn update_address(
     signal: Signal,
     at: OffsetDateTime,
 ) -> AppResult<bool> {
-    let created = sqlx::query(
+    // One round trip: insert the row if it is new, lock it either way (the no-op DO UPDATE),
+    // and return its current values; xmax = 0 only for a row this statement inserted.
+    let upserted = sqlx::query_as::<_, UpsertedAddress>(&format!(
         r#"
         INSERT INTO intel_addresses (address_hash, domain, first_seen_at, last_event_at, updated_at)
         VALUES ($1, $2, $3, $3, now())
-        ON CONFLICT (address_hash) DO NOTHING
-        "#,
-    )
+        ON CONFLICT (address_hash) DO UPDATE SET address_hash = EXCLUDED.address_hash
+        RETURNING {ADDRESS_COLUMNS}, (xmax = 0) AS inserted
+        "#
+    ))
     .bind(hash)
     .bind(domain)
     .bind(at)
-    .execute(&mut **transaction)
-    .await?
-    .rows_affected()
-        > 0;
-
-    let row = sqlx::query_as::<_, AddressRow>(&format!(
-        "SELECT {ADDRESS_COLUMNS} FROM intel_addresses WHERE address_hash = $1 FOR UPDATE"
-    ))
-    .bind(hash)
     .fetch_one(&mut **transaction)
     .await?;
+    let created = upserted.inserted;
 
-    let mut record = AddressRecord::from(row);
+    let mut record = AddressRecord::from(upserted.row);
     record.apply(signal, at);
 
     sqlx::query(
@@ -284,64 +294,50 @@ impl From<DomainRow> for DomainRecord {
 const DOMAIN_COLUMNS: &str = "addresses, delivered, hard_bounces, soft_bounces, complaints, \
      first_seen_at, last_event_at, last_hard_bounce_at";
 
+/// Adds the event to the domain's counters in one statement. Returns the domain's deliveries
+/// and stored learned state afterwards.
 async fn update_domain(
     transaction: &mut Transaction<'_, Postgres>,
     domain: &str,
     signal: Signal,
     at: OffsetDateTime,
     new_address: bool,
-) -> AppResult<()> {
-    sqlx::query(
+) -> AppResult<(i64, DomainState)> {
+    let mut delta = DomainRecord::new(at);
+    delta.apply(signal, at, new_address);
+
+    let (delivered, learned_state) = sqlx::query_as::<_, (i64, String)>(
         r#"
-        INSERT INTO intel_domains (domain, first_seen_at, last_event_at, updated_at)
-        VALUES ($1, $2, $2, now())
-        ON CONFLICT (domain) DO NOTHING
+        INSERT INTO intel_domains (
+            domain, addresses, delivered, hard_bounces, soft_bounces, complaints,
+            first_seen_at, last_event_at, last_hard_bounce_at, updated_at
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, now())
+        ON CONFLICT (domain) DO UPDATE SET
+            addresses = intel_domains.addresses + EXCLUDED.addresses,
+            delivered = intel_domains.delivered + EXCLUDED.delivered,
+            hard_bounces = intel_domains.hard_bounces + EXCLUDED.hard_bounces,
+            soft_bounces = intel_domains.soft_bounces + EXCLUDED.soft_bounces,
+            complaints = intel_domains.complaints + EXCLUDED.complaints,
+            first_seen_at = LEAST(intel_domains.first_seen_at, EXCLUDED.first_seen_at),
+            last_event_at = GREATEST(intel_domains.last_event_at, EXCLUDED.last_event_at),
+            last_hard_bounce_at = GREATEST(intel_domains.last_hard_bounce_at, EXCLUDED.last_hard_bounce_at),
+            updated_at = now()
+        RETURNING delivered, learned_state
         "#,
     )
     .bind(domain)
-    .bind(at)
-    .execute(&mut **transaction)
-    .await?;
-
-    let row = sqlx::query_as::<_, DomainRow>(&format!(
-        "SELECT {DOMAIN_COLUMNS} FROM intel_domains WHERE domain = $1 FOR UPDATE"
-    ))
-    .bind(domain)
+    .bind(delta.addresses)
+    .bind(delta.delivered)
+    .bind(delta.hard_bounces)
+    .bind(delta.soft_bounces)
+    .bind(delta.complaints)
+    .bind(delta.first_seen_at)
+    .bind(delta.last_event_at)
+    .bind(delta.last_hard_bounce_at)
     .fetch_one(&mut **transaction)
     .await?;
 
-    let mut record = DomainRecord::from(row);
-    record.apply(signal, at, new_address);
-
-    sqlx::query(
-        r#"
-        UPDATE intel_domains
-        SET
-            addresses = $2,
-            delivered = $3,
-            hard_bounces = $4,
-            soft_bounces = $5,
-            complaints = $6,
-            first_seen_at = $7,
-            last_event_at = $8,
-            last_hard_bounce_at = $9,
-            updated_at = now()
-        WHERE domain = $1
-        "#,
-    )
-    .bind(domain)
-    .bind(record.addresses)
-    .bind(record.delivered)
-    .bind(record.hard_bounces)
-    .bind(record.soft_bounces)
-    .bind(record.complaints)
-    .bind(record.first_seen_at)
-    .bind(record.last_event_at)
-    .bind(record.last_hard_bounce_at)
-    .execute(&mut **transaction)
-    .await?;
-
-    Ok(())
+    Ok((delivered, DomainState::parse(&learned_state)))
 }
 
 /// Distinct addresses of `domain` whose last hard bounce is within the learning window.
@@ -389,6 +385,26 @@ pub async fn refresh_learned_state(
         return Ok(DomainState::Ok);
     };
 
+    settle_learned_state(
+        connection,
+        domain,
+        now,
+        throwaway,
+        delivered,
+        DomainState::parse(&stored),
+    )
+    .await
+}
+
+/// [`refresh_learned_state`] with the domain's deliveries and stored state already known.
+async fn settle_learned_state(
+    connection: &mut PgConnection,
+    domain: &str,
+    now: OffsetDateTime,
+    throwaway: Option<bool>,
+    delivered: i64,
+    stored: DomainState,
+) -> AppResult<DomainState> {
     let recent = recent_hard_bounced_addresses(&mut *connection, domain, now).await?;
     let learned = learn(LearningInput {
         recent_hard_bounced_addresses: recent,
@@ -396,7 +412,6 @@ pub async fn refresh_learned_state(
         provider: lists().is_provider(domain),
         throwaway,
     });
-    let stored = DomainState::parse(&stored);
 
     if let Some(settled) = learned.settled
         && settled != stored

@@ -327,6 +327,9 @@ async fn sending_health_reports_windows() {
     assert_eq!(stable["last_7d"]["hard_bounce_rate"], 0.02);
     assert_eq!(stable["last_7d"]["complaint_rate"], 0.0);
     assert_eq!(body["thresholds"]["min_sends"], 20);
+    // Drops are visible (none here), as is what is still queued.
+    assert_eq!(body["recording"]["dropped_since_start"], 0);
+    assert_eq!(body["recording"]["pending"], 0);
 
     app.cleanup().await;
 }
@@ -590,5 +593,62 @@ async fn retention_works_in_small_batches_and_stops_on_shutdown() {
     );
     assert_eq!(db.count("SELECT count(*) FROM webhook_events").await, 0);
 
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn concurrent_recording_loses_no_update() {
+    let db = TestDb::new().await.with_intel_schema().await;
+    let config = intel_config();
+    let pool = db.extra_pool(config.database_max_connections).await;
+    let intel = Arc::new(Intel::new(
+        &config,
+        pool,
+        Arc::new(resend_router::intel::dns::NoDns),
+    ));
+    let (_stop, shutdown) = watch::channel(false);
+    let (recorder, _task) =
+        resend_router::intel::recorder::Recorder::spawn(Arc::clone(&intel), shutdown);
+
+    // 300 events for five addresses on one domain and one sender, interleaved, so concurrent
+    // transactions contend for the same address, domain and sender-day rows.
+    for index in 0..300 {
+        let (event_type, bounce) = match index % 3 {
+            0 => ("email.sent", None),
+            1 => ("email.delivered", None),
+            _ => ("email.bounced", Some("Permanent")),
+        };
+        let body = event_body(
+            event_type,
+            SENDER,
+            &format!("person-{}@contended.example", index % 5),
+            bounce,
+        );
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert("svix-id", format!("msg_contended_{index}").parse().unwrap());
+        assert!(recorder.submit(&headers, &bytes::Bytes::from(body)));
+    }
+    assert!(recorder.wait_idle(std::time::Duration::from_secs(60)).await);
+
+    assert_eq!(db.count("SELECT count(*) FROM intel_facts").await, 300);
+    let domain = sqlx::query_as::<_, (i64, i64, i64)>(
+        "SELECT addresses, delivered, hard_bounces FROM intel_domains WHERE domain = 'contended.example'",
+    )
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(domain, (5, 100, 100));
+    assert_eq!(
+        db.count("SELECT sum(delivered)::bigint FROM intel_addresses")
+            .await,
+        100
+    );
+    assert_eq!(
+        db.count("SELECT sum(sent)::bigint FROM intel_sender_daily")
+            .await,
+        100
+    );
+
+    intel.pool.close().await;
     db.cleanup().await;
 }
