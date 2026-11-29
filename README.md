@@ -200,7 +200,7 @@ Anything else is `allow`; the reasons are listed either way. The call answers wi
 
 `GET /v1/health/sending` (same bearer tokens) returns, per sender domain, for the last 24 hours (exact, from the facts by event time) and the last 7 UTC days (from the daily table): `sent`, `delivered`, `hard_bounces`, `complaints`, `sends`, `hard_bounce_rate`, `complaint_rate`. Rates divide by `sends = max(sent, delivered + hard_bounces)`, so they stay meaningful if the webhook is not subscribed to `email.sent`; a rate is `null` when `sends` is 0.
 
-Every 5 minutes the router checks the 7-day numbers. When a sender domain has at least 20 sends and a hard-bounce rate above 2% or a complaint rate above 0.05% (Resend's own limits are about twice those; constants in `src/intel/health.rs`), it logs one `error` line per domain per UTC day with the numbers, and if `ALERT_WEBHOOK_URL` is set, POSTs:
+Every 5 minutes the router checks the 7-day numbers. When a sender domain has at least 20 sends and a hard-bounce rate above 2% or a complaint rate above 0.05% (constants in `src/intel/health.rs`; set at about half of what Resend is understood to tolerate), it logs one `error` line per domain per UTC day with the numbers, and if `ALERT_WEBHOOK_URL` is set, POSTs:
 
 ```json
 { "type": "sending_health.threshold_exceeded", "id": "<uuid>", "day": "2026-11-29",

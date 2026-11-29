@@ -13,9 +13,9 @@ use uuid::Uuid;
 
 /// Alerts need at least this many sends in the window.
 pub const MIN_SENDS_FOR_ALERT: i64 = 20;
-/// Alert when the hard-bounce rate is above this (Resend's own limit is about 4%).
+/// Alert when the hard-bounce rate is above this.
 pub const HARD_BOUNCE_RATE_ALERT: f64 = 0.02;
-/// Alert when the complaint rate is above this (Resend's own limit is about 0.1%).
+/// Alert when the complaint rate is above this.
 pub const COMPLAINT_RATE_ALERT: f64 = 0.0005;
 /// The alert window, in UTC days including today.
 pub const ALERT_WINDOW_DAYS: i64 = 7;
