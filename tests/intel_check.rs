@@ -996,3 +996,33 @@ async fn a_bounce_without_a_known_type_is_soft() {
 
     app.cleanup().await;
 }
+
+#[tokio::test]
+async fn system_purpose_never_looks_up_dns() {
+    let app = app().await;
+    app.dns.set("never-looked-up.example", StubAnswer::Hang);
+
+    let started = Instant::now();
+    assert_verdict(
+        &app.check("x@never-looked-up.example", "system").await,
+        "allow",
+        &[],
+    );
+    assert!(started.elapsed() < Duration::from_secs(1));
+    assert_eq!(app.dns.lookup_count(), 0);
+
+    // A fresh cached lookup is still used for the reasons.
+    app.dns.set(
+        "cached-shape.example",
+        StubAnswer::Records(throwaway_records("cached-shape.example")),
+    );
+    app.check("x@cached-shape.example", "signup").await;
+    assert_verdict(
+        &app.check("x@cached-shape.example", "system").await,
+        "allow",
+        &["domain_throwaway_pattern"],
+    );
+    assert_eq!(app.dns.lookup_count(), 1);
+
+    app.cleanup().await;
+}
