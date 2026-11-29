@@ -18,6 +18,7 @@ pub const DNS_CACHE_IDLE_DAYS: i64 = 30;
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PruneOutcome {
     pub facts: u64,
+    pub forget_marks: u64,
     pub addresses: u64,
     pub dns_rows: u64,
 }
@@ -33,6 +34,23 @@ pub async fn prune(
         DELETE FROM intel_facts
         WHERE id IN (
             SELECT id FROM intel_facts
+            WHERE occurred_at < $1
+            ORDER BY occurred_at ASC
+            LIMIT $2
+        )
+        "#,
+        now - Duration::days(FACT_RETENTION_DAYS),
+        shutdown,
+    )
+    .await?;
+
+    // Forget marks go with their facts (no foreign key: none was added to `intel_facts`).
+    let forget_marks = delete_in_batches(
+        pool,
+        r#"
+        DELETE FROM intel_forgotten_facts
+        WHERE fact_id IN (
+            SELECT fact_id FROM intel_forgotten_facts
             WHERE occurred_at < $1
             ORDER BY occurred_at ASC
             LIMIT $2
@@ -77,6 +95,7 @@ pub async fn prune(
 
     Ok(PruneOutcome {
         facts,
+        forget_marks,
         addresses,
         dns_rows,
     })

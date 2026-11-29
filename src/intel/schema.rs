@@ -53,7 +53,10 @@ pub async fn apply(pool: &PgPool) -> AppResult<i32> {
     apply_with(pool, SchemaLimits::default()).await
 }
 
-const STEPS: &[(i32, &str)] = &[(1, include_str!("schema/v1.sql"))];
+const STEPS: &[(i32, &str)] = &[
+    (1, include_str!("schema/v1.sql")),
+    (2, include_str!("schema/v2.sql")),
+];
 
 /// Applies missing steps. Returns the schema version now in place.
 async fn apply_with(pool: &PgPool, limits: SchemaLimits) -> AppResult<i32> {

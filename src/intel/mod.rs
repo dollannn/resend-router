@@ -9,6 +9,7 @@ pub mod check;
 pub mod clients;
 pub mod dns;
 pub mod event;
+pub mod forget;
 pub mod health;
 pub mod http;
 pub mod learning;

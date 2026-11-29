@@ -89,6 +89,7 @@ pub async fn run(
                 match prune::prune(&intel.pool, OffsetDateTime::now_utc(), &shutdown).await {
                     Ok(outcome) => tracing::info!(
                         deleted_facts = outcome.facts,
+                        deleted_forget_marks = outcome.forget_marks,
                         deleted_addresses = outcome.addresses,
                         deleted_dns_rows = outcome.dns_rows,
                         fact_retention_days = prune::FACT_RETENTION_DAYS,

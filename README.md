@@ -187,6 +187,29 @@ DELETE FROM intel_manual_domains WHERE domain = 'good.example';
 
 Domains are lowercase, without `@` or a trailing dot. A manual entry applies to exactly that domain. When the database cannot be reached, `/v1/check` cannot read manual entries and refuses a listed domain even if it was allowed by hand.
 
+### Undoing what the router learned
+
+A provider that rejects our mail for a few hours makes many good addresses hard bounce, and the router then refuses them for up to 395 days. The records are under a keyed digest, so SQL cannot find one address. Two subcommands of the same binary undo it. They run inside the service, with its variables, for example `railway ssh` into the service and then:
+
+```bash
+# See what forgetting the bounces of a time range would change (nothing is written):
+resend-router forget-bounces --from 2026-11-28T10:00:00Z --to 2026-11-28T14:00:00Z \
+  --reason "provider X rejected all mail, ticket 123" --dry-run
+# ...and do it:
+resend-router forget-bounces --from 2026-11-28T10:00:00Z --to 2026-11-28T14:00:00Z \
+  --reason "provider X rejected all mail, ticket 123"
+
+# Forget one address. Type it when asked (or pipe it in); it is never a command-line argument,
+# so it lands in no shell history or process list, and nothing prints it.
+resend-router forget-address --reason "the person asked by mail, ticket 456"
+```
+
+- `forget-bounces` forgets the hard bounces and suppressions whose event time is in `[from, to)`: an address is set back to what its other events say (`ok`, unless a hard bounce or suppression outside the range is not followed by a delivery; a complaint stays), its counters lose the forgotten ones, and so does its domain's. It also corrects addresses whose last bounce is in the range when the facts themselves are already gone (facts are kept 35 days); a bounce older than the facts cannot be dated any more and does not keep an address refused. The facts stay (so a replayed webhook is still a duplicate) and are marked forgotten, so running the same range again changes nothing. A bounce webhook from the range that arrives later (Resend retries for a while) is learned as usual; run the command again then.
+- `forget-address` deletes the address's row, unlinks its facts from it (the rows stay, without the digest) and takes its counts out of its domain's counters.
+- **Domain learning is recomputed, not cleared.** The learning rule reads only per-address facts (each address's last hard bounce within 30 days, the domain's deliveries), so once those are corrected the rule gives exactly the state the remaining events justify, and what other, real bounces taught is kept. A domain blocked only by the outage's bounces is `ok` again.
+- Each run prints its counts, logs one `warn` line (`operator forgot learned email intelligence`, with the counts and the reason) and writes one row to `intel_audit` with the counts and the reason; `--dry-run` writes no row. Neither ever holds an address or a digest; a reason containing `@` or 32 hex digits in a row is refused. `--reason` is required, at most 500 characters.
+- Also remove the addresses from Resend's suppression list. Otherwise Resend keeps refusing to send to them, each attempt is an `email.suppressed` event, and the router learns them as bounced again.
+
 ### Mail records
 
 For `signup` and `user_sent`, `/v1/check` looks up a domain's mail records when it has no fresh cached result and the answer could still change the verdict (cached in `intel_domain_dns`): MX records, whether the MX is null, whether the MX hosts resolve (the first 5 by preference are tried), whether the domain itself has an A or AAAA record, and its SPF record. `system` never looks up (nothing DNS shows can change its verdict) but uses a fresh cached result. Nor does a verdict that is already `refuse` without DNS (DNS only adds reasons): a listed throwaway domain, a domain blocked by hand or learned as blocked, an address that hard bounced or complained, an invalid address. These are answered at once, without starting a lookup.
@@ -256,7 +279,7 @@ The POST is signed like a forwarded delivery (same headers and signature input, 
 Retention is gentle: it starts no earlier than 3 minutes after startup (the first run is at the first maintenance tick after that, about 5 minutes in), runs hourly, deletes in batches of 100 with a 500 ms pause between full batches, and stops between batches when shutdown starts.
 
 - **Routed events**, with `EVENT_RETENTION_DAYS` set: an event (raw body and headers), its delivery jobs and their attempts are deleted once every job has `succeeded` or `failed` and the last one completed more than that many days ago. Events with a job still queued or retrying are kept. With `INTEL_HASH_KEY` set, event retention waits until the backfill has really finished once (its marker row), even when intelligence could not start. **Deduplication of a replayed Resend event (same `svix-id`) lasts only as long as its event is kept**: a replay after that is stored and forwarded again.
-- **Intelligence tables**, whenever intelligence is on (no variable): facts older than 35 days by event time (`FACT_RETENTION_DAYS` in `src/intel/prune.rs`; deduplication of facts lasts as long), address rows with no event for 395 days (`ADDRESS_RETENTION_DAYS`), and DNS cache rows neither read nor refreshed for 30 days (`DNS_CACHE_IDLE_DAYS`). Domain rows, the daily sender numbers and alerts are kept.
+- **Intelligence tables**, whenever intelligence is on (no variable): facts older than 35 days by event time (`FACT_RETENTION_DAYS` in `src/intel/prune.rs`; deduplication of facts lasts as long), address rows with no event for 395 days (`ADDRESS_RETENTION_DAYS`), and DNS cache rows neither read nor refreshed for 30 days (`DNS_CACHE_IDLE_DAYS`). The marks of forgotten facts go with their facts. Domain rows, the daily sender numbers, alerts and the audit rows of forget commands (`intel_audit`) are kept.
 
 ## Railway deployment
 

@@ -10,7 +10,7 @@ use resend_router::{
         recorder::Recorder,
         schema,
     },
-    maintenance, web,
+    maintenance, operator, web,
 };
 use sqlx::postgres::PgPoolOptions;
 use std::{sync::Arc, time::Duration};
@@ -25,6 +25,12 @@ const INTEL_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(2);
 #[tokio::main]
 async fn main() -> AppResult<()> {
     init_tracing();
+
+    // Operator subcommands (src/operator.rs). Without arguments the router starts as before.
+    let args = std::env::args().skip(1).collect::<Vec<_>>();
+    if !args.is_empty() {
+        std::process::exit(operator::run(&args).await);
+    }
 
     let (config, problems) = Config::from_env()?;
     for problem in &problems {

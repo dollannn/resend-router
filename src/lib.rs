@@ -4,6 +4,7 @@ pub mod delivery;
 pub mod error;
 pub mod intel;
 pub mod maintenance;
+pub mod operator;
 pub mod resend;
 pub mod retention;
 pub mod router;

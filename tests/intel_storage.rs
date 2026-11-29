@@ -475,6 +475,7 @@ async fn intelligence_retention_prunes_old_facts_idle_addresses_and_idle_dns_row
         outcome,
         PruneOutcome {
             facts: 1,
+            forget_marks: 0,
             addresses: 1,
             dns_rows: 1
         }
@@ -521,10 +522,10 @@ async fn intel_schema_is_applied_once_and_is_idempotent() {
 
     let first = resend_router::intel::schema::apply(&db.pool).await.unwrap();
     let second = resend_router::intel::schema::apply(&db.pool).await.unwrap();
-    assert_eq!((first, second), (1, 1));
+    assert_eq!((first, second), (2, 2));
     assert_eq!(
         db.count("SELECT count(*) FROM intel_schema_version").await,
-        1
+        2
     );
 
     // Concurrent instances: the advisory lock serialises them.
@@ -533,7 +534,7 @@ async fn intel_schema_is_applied_once_and_is_idempotent() {
         resend_router::intel::schema::apply(&pool),
         resend_router::intel::schema::apply(&pool)
     );
-    assert_eq!((a.unwrap(), b.unwrap()), (1, 1));
+    assert_eq!((a.unwrap(), b.unwrap()), (2, 2));
 
     // The sqlx migrator still knows only the routing migration.
     assert_eq!(db.count("SELECT count(*) FROM _sqlx_migrations").await, 1);
@@ -545,8 +546,62 @@ async fn intel_schema_is_applied_once_and_is_idempotent() {
         .unwrap();
     assert_eq!(
         resend_router::intel::schema::apply(&db.pool).await.unwrap(),
-        1
+        2
     );
+
+    db.cleanup().await;
+}
+
+/// Round 5: a database at step 1 (the deployed build) gains step 2, which only adds tables.
+#[tokio::test]
+async fn step_2_only_adds_tables_to_a_step_1_database() {
+    let db = TestDb::new().await;
+    let columns = |db: &TestDb| {
+        let pool = db.pool.clone();
+        async move {
+            sqlx::query_scalar::<_, String>(
+                r#"
+                SELECT table_name || '.' || column_name || ':' || data_type
+                FROM information_schema.columns
+                WHERE table_schema = current_schema() AND table_name LIKE 'intel%'
+                  AND table_name NOT IN ('intel_forgotten_facts', 'intel_audit')
+                ORDER BY 1
+                "#,
+            )
+            .fetch_all(&pool)
+            .await
+            .unwrap()
+        }
+    };
+
+    // Step 1 exactly as the deployed build applied it.
+    sqlx::raw_sql(include_str!("../src/intel/schema/v1.sql"))
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    sqlx::raw_sql(
+        "CREATE TABLE intel_schema_version (version integer PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now()); INSERT INTO intel_schema_version (version) VALUES (1);",
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let before = columns(&db).await;
+
+    assert_eq!(
+        resend_router::intel::schema::apply(&db.pool).await.unwrap(),
+        2
+    );
+    assert_eq!(columns(&db).await, before, "no step 1 table changed");
+    for table in ["intel_forgotten_facts", "intel_audit"] {
+        assert_eq!(
+            db.count(&format!(
+                "SELECT count(*) FROM information_schema.tables WHERE table_schema = current_schema() AND table_name = '{table}'"
+            ))
+            .await,
+            1,
+            "{table}"
+        );
+    }
 
     db.cleanup().await;
 }
@@ -717,7 +772,7 @@ async fn the_schema_step_gives_up_when_another_session_holds_its_lock() {
         schema::apply_within(&db.pool, SchemaLimits::default())
             .await
             .unwrap(),
-        1
+        2
     );
 
     db.cleanup().await;

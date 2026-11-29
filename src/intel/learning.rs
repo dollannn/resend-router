@@ -181,6 +181,46 @@ impl AddressRecord {
         }
     }
 
+    /// Forgets the hard bounces and suppressions that happened in `range` (an operator's
+    /// `forget-bounces`): `hard_bounces` and `suppressions` of them are known from facts.
+    /// `remaining_hard_bounce_at` / `remaining_suppressed_at` are the latest ones outside the
+    /// range that facts still show. When the last one of a kind was in the range, at least one
+    /// is forgotten even without a fact (the facts are kept 35 days, the address 395), and the
+    /// last time becomes the latest remaining one, or none: a bounce older than the facts can no
+    /// longer be dated, and is not used to keep refusing the address. Then the state is what
+    /// the remaining events give: `bounced` if a remaining hard bounce or suppression is not
+    /// followed by a delivery; a complaint stays.
+    pub fn forget_bounces(
+        &mut self,
+        range: &std::ops::Range<OffsetDateTime>,
+        hard_bounces: i64,
+        suppressions: i64,
+        remaining_hard_bounce_at: Option<OffsetDateTime>,
+        remaining_suppressed_at: Option<OffsetDateTime>,
+    ) {
+        let in_range = |at: Option<OffsetDateTime>| at.is_some_and(|at| range.contains(&at));
+
+        let (mut hard_bounces, mut suppressions) = (hard_bounces.max(0), suppressions.max(0));
+        if in_range(self.last_hard_bounce_at) {
+            hard_bounces = hard_bounces.max(1);
+            self.last_hard_bounce_at = remaining_hard_bounce_at;
+        }
+        if in_range(self.last_suppressed_at) {
+            suppressions = suppressions.max(1);
+            self.last_suppressed_at = remaining_suppressed_at;
+        }
+        self.hard_bounces = (self.hard_bounces - hard_bounces).max(0);
+        self.suppressions = (self.suppressions - suppressions).max(0);
+
+        if self.state != AddressState::Complained {
+            let bounced_at = self.last_hard_bounce_at.max(self.last_suppressed_at);
+            self.state = match bounced_at {
+                Some(bounced_at) if !self.delivered_after(bounced_at) => AddressState::Bounced,
+                _ => AddressState::Ok,
+            };
+        }
+    }
+
     fn delivered_after(&self, at: OffsetDateTime) -> bool {
         self.last_delivered_at
             .is_some_and(|delivered| delivered > at)
@@ -415,6 +455,70 @@ mod tests {
             newer_first.apply(Signal::Delivered, t(3));
             assert_eq!(newer_first.state, AddressState::Bounced);
         }
+    }
+
+    #[test]
+    fn forgetting_bounces_in_a_range() {
+        let range = t(10)..t(20);
+
+        // Bounced only inside the range: ok again, nothing left.
+        let mut address = AddressRecord::new(t(0));
+        address.apply(Signal::HardBounce, t(12));
+        address.apply(Signal::Suppressed, t(15));
+        address.forget_bounces(&range, 1, 1, None, None);
+        assert_eq!(address.state, AddressState::Ok);
+        assert_eq!((address.hard_bounces, address.suppressions), (0, 0));
+        assert_eq!(address.last_hard_bounce_at, None);
+        assert_eq!(address.last_suppressed_at, None);
+
+        // An earlier bounce outside the range, never followed by a delivery: still bounced.
+        let mut address = AddressRecord::new(t(0));
+        address.apply(Signal::HardBounce, t(5));
+        address.apply(Signal::HardBounce, t(12));
+        address.forget_bounces(&range, 1, 0, Some(t(5)), None);
+        assert_eq!(address.state, AddressState::Bounced);
+        assert_eq!(address.hard_bounces, 1);
+        assert_eq!(address.last_hard_bounce_at, Some(t(5)));
+
+        // ...followed by a delivery before the range: ok.
+        let mut address = AddressRecord::new(t(0));
+        address.apply(Signal::HardBounce, t(5));
+        address.apply(Signal::Delivered, t(7));
+        address.apply(Signal::HardBounce, t(12));
+        address.forget_bounces(&range, 1, 0, Some(t(5)), None);
+        assert_eq!(address.state, AddressState::Ok);
+
+        // A later bounce after the range stays, and so does its state.
+        let mut address = AddressRecord::new(t(0));
+        address.apply(Signal::HardBounce, t(12));
+        address.apply(Signal::HardBounce, t(25));
+        address.forget_bounces(&range, 1, 0, Some(t(25)), None);
+        assert_eq!(address.state, AddressState::Bounced);
+        assert_eq!(address.last_hard_bounce_at, Some(t(25)));
+        assert_eq!(address.hard_bounces, 1);
+
+        // The facts are gone (older than their retention) but the last bounce was in range.
+        let mut address = AddressRecord::new(t(0));
+        address.apply(Signal::HardBounce, t(12));
+        address.forget_bounces(&range, 0, 0, None, None);
+        assert_eq!(address.state, AddressState::Ok);
+        assert_eq!(address.hard_bounces, 0);
+
+        // A complaint is not a bounce: it stays.
+        let mut address = AddressRecord::new(t(0));
+        address.apply(Signal::HardBounce, t(12));
+        address.apply(Signal::Complaint, t(13));
+        address.forget_bounces(&range, 1, 0, None, None);
+        assert_eq!(address.state, AddressState::Complained);
+
+        // Counters never go below zero; forgetting nothing changes nothing.
+        let mut address = AddressRecord::new(t(0));
+        address.apply(Signal::HardBounce, t(5));
+        let before = address.clone();
+        address.forget_bounces(&range, 0, 0, Some(t(5)), None);
+        assert_eq!(address, before);
+        address.forget_bounces(&range, 9, 9, Some(t(5)), None);
+        assert_eq!((address.hard_bounces, address.suppressions), (0, 0));
     }
 
     #[test]

@@ -25,6 +25,7 @@ pub type LookupResult = Result<MailRecords, DnsLookupError>;
 
 pub struct Lookups {
     permits: Arc<Semaphore>,
+    max_in_flight: usize,
 }
 
 impl Default for Lookups {
@@ -37,12 +38,14 @@ impl Lookups {
     pub fn new(max_in_flight: usize) -> Self {
         Self {
             permits: Arc::new(Semaphore::new(max_in_flight)),
+            max_in_flight,
         }
     }
 
     /// Lookups running now.
     pub fn in_flight(&self) -> usize {
-        MAX_LOOKUPS_IN_FLIGHT.saturating_sub(self.permits.available_permits())
+        self.max_in_flight
+            .saturating_sub(self.permits.available_permits())
     }
 
     /// Starts a lookup of `domain` that caches its result (see [`lookup_and_cache`]) and sends
