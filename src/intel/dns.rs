@@ -84,6 +84,15 @@ impl MailRecords {
             .is_some_and(|hosts| !hosts.is_empty() && !self.null_mx)
     }
 
+    /// True when nothing at all is known: the lookup failed entirely. Such a result is not
+    /// cached.
+    pub fn is_entirely_unknown(&self) -> bool {
+        self.domain_exists.is_none()
+            && self.mx_hosts.is_none()
+            && self.has_address.is_none()
+            && self.spf.is_none()
+    }
+
     /// True when any fact that matters is unknown.
     pub fn has_unknown(&self) -> bool {
         self.domain_exists.is_none()
@@ -391,7 +400,7 @@ impl HickoryMailDns {
         })
     }
 
-    async fn lookup_records(&self, domain: &str) -> MailRecords {
+    async fn lookup_records(&self, domain: &str) -> Result<MailRecords, DnsLookupError> {
         let started = Instant::now();
         let fqdn = format!("{domain}.");
         let (mx, a, aaaa, txt) = tokio::join!(
@@ -416,6 +425,15 @@ impl HickoryMailDns {
                 txt_record
             ),
         );
+
+        // A lookup that failed entirely is an error, so that it leaves no cache row.
+        if mx == Answer::Failed
+            && a == Answer::Failed
+            && aaaa == Answer::Failed
+            && txt == Answer::Failed
+        {
+            return Err(DnsLookupError::Failed("every query failed".to_string()));
+        }
 
         let mut mx_host_addresses = Vec::new();
         if let Some(hosts) = sorted_mx_hosts(&mx) {
@@ -449,13 +467,13 @@ impl HickoryMailDns {
             }
         }
 
-        records_from_answers(&Answers {
+        Ok(records_from_answers(&Answers {
             mx,
             a,
             aaaa,
             txt,
             mx_host_addresses,
-        })
+        }))
     }
 }
 
@@ -482,7 +500,7 @@ where
 
 impl MailDns for HickoryMailDns {
     fn lookup<'a>(&'a self, domain: &'a str) -> LookupFuture<'a> {
-        Box::pin(async move { Ok(self.lookup_records(domain).await) })
+        Box::pin(self.lookup_records(domain))
     }
 }
 

@@ -1026,3 +1026,44 @@ async fn system_purpose_never_looks_up_dns() {
 
     app.cleanup().await;
 }
+
+#[tokio::test]
+async fn a_lookup_that_failed_entirely_leaves_no_cache_row() {
+    let app = app().await;
+    app.dns.set(
+        "all-failed.example",
+        StubAnswer::Records(MailRecords::unknown()),
+    );
+    app.dns.set("errored.example", StubAnswer::Fail);
+
+    for domain in ["all-failed.example", "errored.example"] {
+        for _ in 0..2 {
+            assert_verdict(
+                &app.check(&format!("x@{domain}"), "signup").await,
+                "allow",
+                &["domain_unknown"],
+            );
+        }
+    }
+    assert_eq!(app.dns.lookup_count(), 4, "looked up again every time");
+    assert_eq!(
+        app.db.count("SELECT count(*) FROM intel_domain_dns").await,
+        0
+    );
+
+    // A partial failure is still a result, kept for 15 minutes.
+    app.dns.set(
+        "half-failed.example",
+        StubAnswer::Records(MailRecords {
+            has_address: None,
+            ..healthy_records("half-failed.example")
+        }),
+    );
+    app.check("x@half-failed.example", "signup").await;
+    assert_eq!(
+        app.db.count("SELECT count(*) FROM intel_domain_dns").await,
+        1
+    );
+
+    app.cleanup().await;
+}

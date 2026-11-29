@@ -191,6 +191,13 @@ async fn resolve_dns(
     }
 
     match tokio::time::timeout(DNS_TIME_LIMIT, intel.dns.lookup(domain)).await {
+        Ok(Ok(records)) if records.is_entirely_unknown() => {
+            tracing::info!(
+                domain,
+                "every mail record query failed; domain_unknown, not cached"
+            );
+            (DnsOutcome::Unknown, "failed")
+        }
         Ok(Ok(records)) => {
             if let Err(error) = store::save_dns(&intel.pool, domain, now, &records).await {
                 tracing::warn!(%error, domain, "failed to cache mail records");
