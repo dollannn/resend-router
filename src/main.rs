@@ -4,7 +4,7 @@ use resend_router::{
     delivery,
     error::AppResult,
     intel::{
-        Intel,
+        self, Intel,
         dns::{HickoryMailDns, MailDns, NoDns},
         keycheck::{self, KeyCheck},
         lists::lists,
@@ -13,7 +13,7 @@ use resend_router::{
     },
     maintenance, operator, web,
 };
-use sqlx::postgres::PgPoolOptions;
+use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use std::{sync::Arc, time::Duration};
 use tokio::{net::TcpListener, sync::watch};
 use tracing_subscriber::EnvFilter;
@@ -127,7 +127,9 @@ async fn build_intel(config: &Config) -> AppResult<Option<Arc<Intel>>> {
     let pool = PgPoolOptions::new()
         .max_connections(intel_config.database_max_connections)
         .acquire_timeout(INTEL_ACQUIRE_TIMEOUT)
-        .connect_lazy(&config.database_url)?;
+        .connect_lazy_with(intel::with_session_limits(
+            config.database_url.parse::<PgConnectOptions>()?,
+        ));
     match schema::apply_within(&pool, schema::SchemaLimits::default()).await {
         Ok(version) => tracing::info!(version, "email intelligence schema ready"),
         Err(error) => {

@@ -855,3 +855,56 @@ async fn the_hash_key_is_compared_with_its_stored_check_value() {
 
     db.cleanup().await;
 }
+
+/// Round 6, S11: the intelligence pool's sessions have a statement and a lock timeout, and a
+/// fact lost to a lock wait is counted in `recording.dropped_since_start`.
+#[tokio::test]
+async fn a_fact_lost_to_a_lock_wait_is_counted_as_dropped() {
+    let app = spawn_app(AppOptions::default()).await;
+    let intel = app.intel.clone().unwrap();
+    let limits = sqlx::query_as::<_, (String, String)>(
+        "SELECT current_setting('statement_timeout'), current_setting('lock_timeout')",
+    )
+    .fetch_one(&intel.pool)
+    .await
+    .unwrap();
+    assert_eq!(limits, ("5s".to_string(), "2s".to_string()));
+
+    app.send_event("email.delivered", SENDER, "locked@customer.example", None)
+        .await;
+    // Another session (a forget, say) holds the address row.
+    let mut holder = app.db.pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM intel_addresses WHERE domain = 'customer.example' FOR UPDATE")
+        .execute(&mut *holder)
+        .await
+        .unwrap();
+
+    let started = std::time::Instant::now();
+    app.send_event("email.delivered", SENDER, "locked@customer.example", None)
+        .await;
+    let waited = started.elapsed();
+    holder.rollback().await.unwrap();
+
+    assert!(
+        waited >= std::time::Duration::from_secs(2) && waited < std::time::Duration::from_secs(3),
+        "gave up at the 2 s lock timeout: {waited:?}"
+    );
+    assert_eq!(app.recorder.as_ref().unwrap().dropped(), 1);
+    let health: Value = serde_json::from_slice(
+        &app.http
+            .get(format!("{}/v1/health/sending", app.base_url))
+            .bearer_auth(CLIENT_TOKEN)
+            .send()
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(health["recording"]["dropped_since_start"], 1, "{health}");
+    // The lost event left nothing half-written.
+    assert_eq!(app.db.count("SELECT count(*) FROM intel_facts").await, 1);
+
+    app.cleanup().await;
+}

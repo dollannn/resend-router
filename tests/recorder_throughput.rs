@@ -61,7 +61,7 @@ async fn intel(db: &TestDb) -> Arc<Intel> {
         .and_then(|value| value.parse().ok())
         .unwrap_or(resend_router::config::DEFAULT_INTEL_DATABASE_MAX_CONNECTIONS);
     println!("BENCH intelligence pool: {size} connections");
-    let pool = db.extra_pool(size).await;
+    let pool = db.intel_pool(size).await;
     Arc::new(Intel::new(
         &config,
         pool,
@@ -73,9 +73,7 @@ fn record_with(intel: &Arc<Intel>) -> RecordFn {
     let intel = Arc::clone(intel);
     Arc::new(move |job: Job| {
         let intel = Arc::clone(&intel);
-        Box::pin(async move {
-            intel.record(&job.svix_id, &job.body, job.received_at).await;
-        })
+        Box::pin(async move { intel.record(&job.svix_id, &job.body, job.received_at).await })
     })
 }
 

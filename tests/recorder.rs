@@ -33,6 +33,7 @@ async fn a_full_queue_drops_and_counts_without_waiting() {
             Box::pin(async move {
                 started.notify_one();
                 release.notified().await;
+                true
             })
         })
     };
@@ -76,6 +77,7 @@ async fn a_panic_while_recording_does_not_stop_the_task() {
                     panic!("made-up failure while recording");
                 }
                 recorded.fetch_add(1, Ordering::SeqCst);
+                true
             })
         })
     };
@@ -103,6 +105,7 @@ async fn shutdown_drains_then_stops_within_the_drain_time() {
                 }
                 tokio::time::sleep(Duration::from_millis(20)).await;
                 recorded.fetch_add(1, Ordering::SeqCst);
+                true
             })
         })
     };
@@ -133,7 +136,7 @@ async fn shutdown_drains_then_stops_within_the_drain_time() {
 
 #[tokio::test]
 async fn an_event_without_svix_id_is_not_queued() {
-    let record: RecordFn = Arc::new(|_job: Job| Box::pin(async {}));
+    let record: RecordFn = Arc::new(|_job: Job| Box::pin(async { true }));
     let (_shutdown, shutdown_rx) = watch::channel(false);
     let (recorder, _task) = Recorder::spawn_with(record, RecorderOptions::default(), shutdown_rx);
 
@@ -169,6 +172,7 @@ async fn records_up_to_four_events_at_once_and_no_more() {
                     tokio::time::sleep(Duration::from_millis(20)).await;
                 }
                 running.fetch_sub(1, Ordering::SeqCst);
+                true
             })
         })
     };
@@ -196,7 +200,10 @@ async fn the_default_queue_holds_8192_events() {
         let release = Arc::clone(&release);
         Arc::new(move |_job: Job| {
             let release = Arc::clone(&release);
-            Box::pin(async move { release.notified().await })
+            Box::pin(async move {
+                release.notified().await;
+                true
+            })
         })
     };
     let (_shutdown, shutdown_rx) = watch::channel(false);

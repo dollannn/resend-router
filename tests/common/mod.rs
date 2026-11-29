@@ -100,6 +100,18 @@ impl TestDb {
         self
     }
 
+    /// A pool like the router's intelligence pool (with its session limits).
+    pub async fn intel_pool(&self, max_connections: u32) -> PgPool {
+        PgPoolOptions::new()
+            .max_connections(max_connections)
+            .acquire_timeout(Duration::from_secs(2))
+            .connect_with(resend_router::intel::with_session_limits(
+                self.options.clone(),
+            ))
+            .await
+            .unwrap()
+    }
+
     pub async fn extra_pool(&self, max_connections: u32) -> PgPool {
         PgPoolOptions::new()
             .max_connections(max_connections)
@@ -341,7 +353,7 @@ pub async fn spawn_app(options: AppOptions) -> TestApp {
                     )
                     .await
                     .unwrap();
-                    db.extra_pool(3).await
+                    db.intel_pool(3).await
                 }
             };
             Some(Arc::new(Intel::new(

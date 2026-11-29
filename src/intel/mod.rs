@@ -26,12 +26,29 @@ use crate::config::IntelConfig;
 use address::AddressHasher;
 use clients::ClientRegistry;
 use dns::MailDns;
-use sqlx::PgPool;
+use sqlx::{PgPool, postgres::PgConnectOptions};
 use std::{sync::Arc, time::Duration};
 use time::OffsetDateTime;
 
 /// Limit for recording the facts of one webhook.
 pub const RECORD_TIME_LIMIT: Duration = Duration::from_secs(3);
+/// Every statement on an intelligence connection is cancelled by the server after this long,
+/// so a check or a recording that gave up cannot leave its statement holding a connection.
+pub const STATEMENT_TIMEOUT: Duration = Duration::from_secs(5);
+/// And no statement waits longer than this for a lock (a row locked by a forget, say).
+pub const LOCK_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// The intelligence pool's connection options: `options` with [`STATEMENT_TIMEOUT`] and
+/// [`LOCK_TIMEOUT`] for every session. (The schema step and the forgets set their own, locally.)
+pub fn with_session_limits(options: PgConnectOptions) -> PgConnectOptions {
+    options.options([
+        (
+            "statement_timeout",
+            format!("{}ms", STATEMENT_TIMEOUT.as_millis()),
+        ),
+        ("lock_timeout", format!("{}ms", LOCK_TIMEOUT.as_millis())),
+    ])
+}
 
 pub struct Intel {
     /// A pool of its own, so intelligence traffic cannot take routing's connections.
@@ -60,13 +77,15 @@ impl Intel {
     }
 
     /// Records the fact of a verified webhook. Never fails: problems are logged. Called by the
-    /// [`recorder::Recorder`] task, never by the webhook handler.
-    pub async fn record(&self, svix_id: &str, body: &[u8], received_at: OffsetDateTime) {
+    /// [`recorder::Recorder`] task, never by the webhook handler. Returns false when a fact was
+    /// lost (a database error, a lock or statement timeout, or the time limit), so the recorder
+    /// counts it; true when it was recorded or there was nothing to record.
+    pub async fn record(&self, svix_id: &str, body: &[u8], received_at: OffsetDateTime) -> bool {
         let event = match event::parse_event(body) {
             Ok(event) => event,
             Err(error) => {
                 tracing::warn!(%error, "cannot record email intelligence facts");
-                return;
+                return true;
             }
         };
 
@@ -84,21 +103,30 @@ impl Intel {
         .await;
 
         match recorded {
-            Ok(Ok(outcome)) => tracing::debug!(
-                resend_event_type = event.event_type.as_deref(),
-                outcome = ?outcome,
-                "recorded email intelligence fact"
-            ),
-            Ok(Err(error)) => tracing::error!(
-                %error,
-                resend_event_type = event.event_type.as_deref(),
-                "failed to record email intelligence facts; routing is unaffected"
-            ),
-            Err(_) => tracing::error!(
-                resend_event_type = event.event_type.as_deref(),
-                limit_ms = RECORD_TIME_LIMIT.as_millis() as u64,
-                "timed out recording email intelligence facts; routing is unaffected"
-            ),
+            Ok(Ok(outcome)) => {
+                tracing::debug!(
+                    resend_event_type = event.event_type.as_deref(),
+                    outcome = ?outcome,
+                    "recorded email intelligence fact"
+                );
+                true
+            }
+            Ok(Err(error)) => {
+                tracing::error!(
+                    %error,
+                    resend_event_type = event.event_type.as_deref(),
+                    "failed to record email intelligence facts; routing is unaffected"
+                );
+                false
+            }
+            Err(_) => {
+                tracing::error!(
+                    resend_event_type = event.event_type.as_deref(),
+                    limit_ms = RECORD_TIME_LIMIT.as_millis() as u64,
+                    "timed out recording email intelligence facts; routing is unaffected"
+                );
+                false
+            }
         }
     }
 }

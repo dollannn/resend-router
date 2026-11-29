@@ -3,7 +3,8 @@
 //! `CONCURRENCY` events at a time (address state does not depend on the order events are
 //! recorded in, and every transaction takes its row locks in the same order: fact, address,
 //! domain, sender day). When the queue is full the event's fact is dropped and counted, with at
-//! most one `warn` a minute; the count is in `GET /v1/health/sending`. A panic while recording
+//! most one `warn` a minute; a fact lost while recording (an error, a lock or statement
+//! timeout, the time limit) is counted too; the count is in `GET /v1/health/sending`. A panic while recording
 //! is contained and the task carries on. On shutdown the task keeps recording for up to
 //! `DRAIN_TIME`, then stops.
 
@@ -42,8 +43,9 @@ pub struct Job {
     pub received_at: OffsetDateTime,
 }
 
-/// What the task does with each job; normally [`Intel::record`].
-pub type RecordFn = Arc<dyn Fn(Job) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
+/// What the task does with each job; normally [`Intel::record`]. Returns false when the fact
+/// was lost (it is then counted as dropped).
+pub type RecordFn = Arc<dyn Fn(Job) -> Pin<Box<dyn Future<Output = bool> + Send>> + Send + Sync>;
 
 #[derive(Debug, Clone, Copy)]
 pub struct RecorderOptions {
@@ -82,9 +84,7 @@ impl Recorder {
     pub fn spawn(intel: Arc<Intel>, shutdown: watch::Receiver<bool>) -> (Self, JoinHandle<()>) {
         let record: RecordFn = Arc::new(move |job: Job| {
             let intel = Arc::clone(&intel);
-            Box::pin(async move {
-                intel.record(&job.svix_id, &job.body, job.received_at).await;
-            })
+            Box::pin(async move { intel.record(&job.svix_id, &job.body, job.received_at).await })
         });
         Self::spawn_with(record, RecorderOptions::default(), shutdown)
     }
@@ -143,7 +143,8 @@ impl Recorder {
         self.stats.pending.load(Ordering::SeqCst)
     }
 
-    /// Events whose fact was dropped because the queue was full.
+    /// Events whose fact was dropped: the queue was full, or recording failed (a database
+    /// error, a lock or statement timeout, the time limit, a panic).
     pub fn dropped(&self) -> u64 {
         self.stats.dropped.load(Ordering::SeqCst)
     }
@@ -194,8 +195,16 @@ async fn run(
             }
             Some(outcome) = in_flight.join_next(), if !in_flight.is_empty() => {
                 stats.pending.fetch_sub(1, Ordering::SeqCst);
-                if let Err(error) = outcome {
-                    tracing::error!(%error, "recording an email intelligence fact panicked; carrying on");
+                match outcome {
+                    Ok(true) => {}
+                    // Lost while recording (already logged): counted like a full queue's drop.
+                    Ok(false) => {
+                        stats.dropped.fetch_add(1, Ordering::SeqCst);
+                    }
+                    Err(error) => {
+                        stats.dropped.fetch_add(1, Ordering::SeqCst);
+                        tracing::error!(%error, "recording an email intelligence fact panicked; carrying on");
+                    }
                 }
             }
             job = receiver.recv(), if !queue_closed && in_flight.len() < concurrency => match job {

@@ -93,7 +93,8 @@ pub struct SendingHealth {
 
 #[derive(Debug, Clone, Copy, Default, Serialize)]
 pub struct RecordingStats {
-    /// Events whose fact was dropped because the queue was full, since this process started.
+    /// Events whose fact was dropped since this process started: the queue was full, or
+    /// recording failed (a database error, a lock or statement timeout, the time limit).
     pub dropped_since_start: u64,
     /// Events queued or being recorded right now.
     pub pending: usize,
