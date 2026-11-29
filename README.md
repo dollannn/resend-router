@@ -235,10 +235,10 @@ Domain rows, the daily sender numbers and alerts are kept.
 
 Migrations are embedded and run on startup. They are additive, so a new version can migrate while the old one still serves. From the email-intelligence version on, the router also starts on a database that has migrations it does not know, so later rollbacks work.
 
-Rolling back to a build from before email intelligence: such a build refuses to start (`VersionMissing(2)`) while `_sqlx_migrations` lists version 2. Remove that row first; the new tables can stay, and `0002_intel.sql` runs again harmlessly on the next roll forward:
+Rolling back to a build from before email intelligence: such a build refuses to start (`VersionMissing`) while `_sqlx_migrations` lists the intelligence migrations (version 2 and later). Remove those rows first; the new tables and columns can stay, and the migrations run again harmlessly on the next roll forward (they are idempotent):
 
 ```sql
-DELETE FROM _sqlx_migrations WHERE version = 2;
+DELETE FROM _sqlx_migrations WHERE version >= 2;
 ```
 
 ## Local development
