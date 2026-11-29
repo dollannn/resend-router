@@ -29,6 +29,23 @@ struct EventRow {
     raw_body: Vec<u8>,
 }
 
+/// Whether the backfill has finished once, read from its marker. Works without a working
+/// intelligence setup (any pool on the database; false while the table does not exist).
+pub async fn finished_once(pool: &sqlx::PgPool) -> AppResult<bool> {
+    let table_exists =
+        sqlx::query_scalar::<_, bool>("SELECT to_regclass('intel_backfill') IS NOT NULL")
+            .fetch_one(pool)
+            .await?;
+    if !table_exists {
+        return Ok(false);
+    }
+    Ok(
+        sqlx::query_scalar::<_, bool>("SELECT EXISTS (SELECT 1 FROM intel_backfill WHERE id = 1)")
+            .fetch_one(pool)
+            .await?,
+    )
+}
+
 pub async fn is_done(intel: &Intel) -> AppResult<bool> {
     Ok(
         sqlx::query_scalar::<_, i16>("SELECT id FROM intel_backfill WHERE id = 1")

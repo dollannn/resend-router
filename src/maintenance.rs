@@ -11,6 +11,7 @@ use crate::{
     },
     retention,
 };
+use sqlx::PgPool;
 use std::{sync::Arc, time::Duration};
 use time::OffsetDateTime;
 use tokio::{sync::watch, time::Instant};
@@ -39,8 +40,9 @@ pub async fn run(
         event_retention_days = config.event_retention_days,
         "maintenance task started"
     );
-    // Retention must not delete events before the backfill has read them.
-    let mut backfilled = intel.is_none();
+    // The intelligence backfill must have read the events before event retention deletes them.
+    let intel_configured = config.intel.is_some();
+    let mut backfilled = false;
     let mut last_retention: Option<Instant> = None;
     let mut last_intel_prune: Option<Instant> = None;
     let retention_from = Instant::now() + RETENTION_START_DELAY;
@@ -94,8 +96,8 @@ pub async fn run(
         }
 
         if let Some(days) = config.event_retention_days
-            && backfilled
             && Instant::now() >= retention_from
+            && event_retention_allowed(db.pool(), intel_configured, backfilled).await
             && last_retention.is_none_or(|at| at.elapsed() >= RETENTION_INTERVAL)
         {
             last_retention = Some(Instant::now());
@@ -127,6 +129,33 @@ pub async fn run(
     }
 
     tracing::info!("maintenance task stopped");
+}
+
+/// Event retention runs without intelligence configured; with `INTEL_HASH_KEY` set, only once
+/// the backfill has really finished once. That holds even when intelligence could not start
+/// (its schema step failed): then the marker row decides, read through the routing pool.
+pub async fn event_retention_allowed(
+    pool: &PgPool,
+    intel_configured: bool,
+    backfilled_here: bool,
+) -> bool {
+    if !intel_configured || backfilled_here {
+        return true;
+    }
+    match backfill::finished_once(pool).await {
+        Ok(finished) => {
+            if !finished {
+                tracing::info!(
+                    "event retention waits until the email intelligence backfill has finished once"
+                );
+            }
+            finished
+        }
+        Err(error) => {
+            tracing::warn!(%error, "cannot tell whether the backfill has finished; event retention waits");
+            false
+        }
+    }
 }
 
 async fn run_backfill(intel: &Intel, shutdown: &watch::Receiver<bool>) -> bool {

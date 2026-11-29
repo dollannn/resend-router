@@ -722,3 +722,34 @@ async fn the_schema_step_gives_up_when_another_session_holds_its_lock() {
 
     db.cleanup().await;
 }
+
+#[tokio::test]
+async fn event_retention_waits_for_a_backfill_that_really_finished() {
+    use resend_router::maintenance::event_retention_allowed;
+
+    let db = TestDb::new().await;
+    // Without intelligence configured, event retention may run.
+    assert!(event_retention_allowed(&db.pool, false, false).await);
+    // Configured, but the schema step failed: no intelligence tables, no backfill. Wait.
+    assert!(!event_retention_allowed(&db.pool, true, false).await);
+
+    let db = db.with_intel_schema().await;
+    // Tables, but the backfill has not finished.
+    assert!(!event_retention_allowed(&db.pool, true, false).await);
+
+    let config = intel_config();
+    let intel = Intel::new(
+        &config,
+        db.extra_pool(2).await,
+        Arc::new(resend_router::intel::dns::NoDns),
+    );
+    let (_stop, shutdown) = watch::channel(false);
+    assert!(matches!(
+        backfill::backfill_once(&intel, &shutdown).await.unwrap(),
+        BackfillResult::Completed { .. }
+    ));
+    assert!(event_retention_allowed(&db.pool, true, false).await);
+
+    intel.pool.close().await;
+    db.cleanup().await;
+}
