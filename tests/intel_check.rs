@@ -721,12 +721,17 @@ async fn reading_a_cached_row_marks_it_read() {
     app.check("b@touched.example", "signup").await;
 
     assert_eq!(app.dns.lookup_count(), 1, "served from the cache");
-    assert_eq!(
-        app.db
-            .count("SELECT count(*) FROM intel_domain_dns WHERE last_read_at > now() - interval '1 minute'")
-            .await,
-        1
-    );
+    // Marked read just after the answer (round 6, S2: the answer does not wait for it).
+    let started = Instant::now();
+    while app
+        .db
+        .count("SELECT count(*) FROM intel_domain_dns WHERE last_read_at > now() - interval '1 minute'")
+        .await
+        == 0
+    {
+        assert!(started.elapsed() < Duration::from_secs(3), "never marked read");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 
     app.cleanup().await;
 }

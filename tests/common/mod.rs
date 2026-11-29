@@ -479,11 +479,20 @@ impl TestApp {
         (status, body)
     }
 
+    /// A check. A result it got from a lookup is cached just after the answer; this waits for
+    /// that write, so a test sees the cache the next check sees. (Lookups still running are not
+    /// waited for.)
     pub async fn check(&self, address: &str, purpose: &str) -> Value {
         let (status, body) = self
             .check_with_token(Some(CLIENT_TOKEN), address, purpose)
             .await;
         assert_eq!(status, StatusCode::OK, "{body}");
+        if let Some(intel) = &self.intel {
+            let started = std::time::Instant::now();
+            while intel.lookups.caching() > 0 && started.elapsed() < Duration::from_secs(5) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
         body
     }
 

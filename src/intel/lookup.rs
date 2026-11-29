@@ -121,6 +121,14 @@ impl Lookups {
         lock(&self.pending).len()
     }
 
+    /// Lookups whose result was handed out and is being cached now.
+    pub fn caching(&self) -> usize {
+        lock(&self.pending)
+            .values()
+            .filter(|progress| matches!(&*progress.borrow(), Progress::Done(_)))
+            .count()
+    }
+
     /// Joins the lookup of `domain` already under way, or starts one, and waits for its result
     /// at most `wait`. A lookup still under way then goes on and caches its result.
     pub async fn lookup(
