@@ -101,7 +101,6 @@ async fn begin(pool: &PgPool) -> AppResult<Transaction<'static, Postgres>> {
 #[derive(Debug, FromRow)]
 struct ForgottenAddress {
     domain: String,
-    delivered: i64,
     hard_bounces: i64,
     soft_bounces: i64,
     complaints: i64,
@@ -109,8 +108,11 @@ struct ForgottenAddress {
     state: String,
 }
 
-/// Forgets one address: its row goes, its facts keep no link to it, and its counts leave its
-/// domain's counters. The domain's learning is recomputed.
+/// Forgets one address: its row goes, its facts keep no link to it, and its bounces and
+/// complaints leave its domain's counters. The domain keeps the address's deliveries: that mail
+/// was once delivered at the domain is not personal once the address row is gone, and taking
+/// it away could make the domain `suspect` or `blocked` for everyone else there. The domain's
+/// learning is recomputed.
 pub async fn forget_address(
     pool: &PgPool,
     hasher: &AddressHasher,
@@ -124,8 +126,7 @@ pub async fn forget_address(
     let row = sqlx::query_as::<_, ForgottenAddress>(
         r#"
         DELETE FROM intel_addresses WHERE address_hash = $1
-        RETURNING domain, delivered, hard_bounces, soft_bounces, complaints,
-                  last_hard_bounce_at, state
+        RETURNING domain, hard_bounces, soft_bounces, complaints, last_hard_bounce_at, state
         "#,
     )
     .bind(&hash)
@@ -151,12 +152,11 @@ pub async fn forget_address(
             r#"
             UPDATE intel_domains
             SET addresses = GREATEST(addresses - 1, 0),
-                delivered = GREATEST(delivered - $2, 0),
-                hard_bounces = GREATEST(hard_bounces - $3, 0),
-                soft_bounces = GREATEST(soft_bounces - $4, 0),
-                complaints = GREATEST(complaints - $5, 0),
+                hard_bounces = GREATEST(hard_bounces - $2, 0),
+                soft_bounces = GREATEST(soft_bounces - $3, 0),
+                complaints = GREATEST(complaints - $4, 0),
                 last_hard_bounce_at = CASE
-                    WHEN $6::timestamptz IS NOT NULL AND last_hard_bounce_at <= $6
+                    WHEN $5::timestamptz IS NOT NULL AND last_hard_bounce_at <= $5
                     THEN (SELECT max(a.last_hard_bounce_at) FROM intel_addresses a WHERE a.domain = $1)
                     ELSE last_hard_bounce_at
                 END,
@@ -165,7 +165,6 @@ pub async fn forget_address(
             "#,
         )
         .bind(&row.domain)
-        .bind(row.delivered)
         .bind(row.hard_bounces)
         .bind(row.soft_bounces)
         .bind(row.complaints)

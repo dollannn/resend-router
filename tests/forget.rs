@@ -382,6 +382,60 @@ async fn forgetting_one_address_removes_it_and_recomputes_its_domain() {
     app.cleanup().await;
 }
 
+/// Round 6, M1: forgetting the one address that ever received mail at a small domain must not
+/// make the domain `suspect` or `blocked` for its colleagues.
+#[tokio::test]
+async fn forgetting_the_only_delivered_address_keeps_the_domain_ok() {
+    let app = app().await;
+    let now = OffsetDateTime::now_utc();
+    let domain = "small-company.example";
+    app.dns
+        .set(domain, StubAnswer::Records(throwaway_records(domain)));
+    app.check(&format!("someone@{domain}"), "signup").await;
+    event(
+        &app,
+        "email.delivered",
+        &format!("good@{domain}"),
+        None,
+        now - Duration::days(20),
+    )
+    .await;
+    for local in ["mistyped-1", "mistyped-2", "mistyped-3"] {
+        bounce(&app, &format!("{local}@{domain}"), now - Duration::days(3)).await;
+    }
+    assert_eq!(
+        learned_state(&app, domain).await,
+        "ok",
+        "the delivery keeps it ok"
+    );
+
+    let intel = app.intel.clone().unwrap();
+    let counts = forget::forget_address(
+        &app.db.pool,
+        &intel.hasher,
+        &parse_address(&format!("good@{domain}")).unwrap(),
+        &reason("the person asked to be forgotten"),
+        now,
+    )
+    .await
+    .unwrap();
+    assert_eq!((counts.addresses, counts.domains_changed), (1, 0));
+    assert_eq!(learned_state(&app, domain).await, "ok");
+    assert_eq!(
+        app.db
+            .count("SELECT delivered FROM intel_domains WHERE domain = 'small-company.example'")
+            .await,
+        1,
+        "the domain keeps the delivery"
+    );
+    // A colleague is still welcome.
+    let colleague = app.check(&format!("colleague@{domain}"), "signup").await;
+    assert_ne!(colleague["verdict"], "refuse", "{colleague}");
+    assert!(!reasons(&colleague).contains(&"domain_blocked".to_string()));
+
+    app.cleanup().await;
+}
+
 /// The binary itself: the address comes from standard input, and nothing it prints or logs
 /// holds the address or its digest.
 #[tokio::test]
