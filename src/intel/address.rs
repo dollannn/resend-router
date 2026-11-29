@@ -127,13 +127,12 @@ pub fn normalize_domain(input: &str) -> Option<String> {
     Some(ascii)
 }
 
-/// Best-effort domain part of something that failed validation, for the response only.
-pub fn domain_part_lossy(input: &str) -> String {
-    strip_display_name(input)
+/// The domain of something that failed validation, only when that domain normalises; otherwise
+/// empty. Text taken from an address that does not parse is never logged, listed or returned.
+pub fn valid_domain_part(input: &str) -> String {
+    input
         .rsplit_once('@')
-        .map(|(_, domain)| {
-            normalize_domain(domain).unwrap_or_else(|| domain.trim().to_ascii_lowercase())
-        })
+        .and_then(|(_, domain)| normalize_domain(domain))
         .unwrap_or_default()
 }
 
@@ -204,7 +203,7 @@ pub fn to_hex(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        AddressHasher, domain_part_lossy, normalize_domain, parse_address, parse_recipient,
+        AddressHasher, normalize_domain, parse_address, parse_recipient, valid_domain_part,
     };
     use hmac::{Hmac, Mac};
     use sha2::Sha256;
@@ -294,9 +293,11 @@ mod tests {
     }
 
     #[test]
-    fn lossy_domain_for_invalid_input() {
-        assert_eq!(domain_part_lossy("some one@Example.com"), "example.com");
-        assert_eq!(domain_part_lossy("nothing"), "");
+    fn domain_of_invalid_input_only_when_it_normalises() {
+        assert_eq!(valid_domain_part("some one@Example.com"), "example.com");
+        assert_eq!(valid_domain_part("nothing"), "");
+        assert_eq!(valid_domain_part("a@secret part.example"), "");
+        assert_eq!(valid_domain_part("a@b@c"), "");
         assert_eq!(
             normalize_domain("@Example.com."),
             Some("example.com".to_string())

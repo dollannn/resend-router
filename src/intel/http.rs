@@ -3,15 +3,17 @@
 use super::{Intel, check, health, verdict::Purpose};
 use crate::{error::AppError, web::AppState};
 use axum::{
-    Json, Router,
+    Extension, Json, Router,
     body::Bytes,
-    extract::{DefaultBodyLimit, State},
-    http::HeaderMap,
+    extract::{Request, State},
+    middleware::{self, Next},
+    response::Response,
     routing::{get, post},
 };
 use serde::Deserialize;
 use std::{sync::Arc, time::Instant};
 use time::OffsetDateTime;
+use tower_http::limit::RequestBodyLimitLayer;
 
 #[derive(Deserialize)]
 struct CheckRequest {
@@ -29,26 +31,43 @@ impl std::fmt::Debug for CheckRequest {
     }
 }
 
-/// Larger request bodies on `/v1/*` are refused with `413`.
+/// Larger request bodies on `/v1/*` are refused with `413` before they are read.
 pub const MAX_REQUEST_BODY_BYTES: usize = 4 * 1024;
 
-pub fn routes() -> Router<AppState> {
+/// The authenticated client's name, put in the request by [`require_client`].
+#[derive(Debug, Clone)]
+struct Client(String);
+
+/// Authentication and the rate limit run as a route layer, before any handler extracts (and
+/// so buffers) the body; the body limit sits inside it.
+pub fn routes(state: &AppState) -> Router<AppState> {
     Router::new()
         .route("/v1/check", post(check_address))
         .route("/v1/health/sending", get(sending_health))
-        .layer(DefaultBodyLimit::max(MAX_REQUEST_BODY_BYTES))
+        .layer(RequestBodyLimitLayer::new(MAX_REQUEST_BODY_BYTES))
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            require_client,
+        ))
 }
 
-fn authorize<'a>(intel: &'a Intel, headers: &HeaderMap) -> Result<&'a str, AppError> {
+async fn require_client(
+    State(state): State<AppState>,
+    mut request: Request,
+    next: Next,
+) -> Result<Response, AppError> {
+    let intel = intel(&state)?;
     let client = intel
         .clients
-        .authenticate(headers)
-        .ok_or(AppError::Unauthorized)?;
-    if !intel.clients.allow(client) {
+        .authenticate(request.headers())
+        .ok_or(AppError::Unauthorized)?
+        .to_string();
+    if !intel.clients.allow(&client) {
         tracing::warn!(client, "intel client rate limited");
-        return Err(AppError::RateLimited(client.to_string()));
+        return Err(AppError::RateLimited(client));
     }
-    Ok(client)
+    request.extensions_mut().insert(Client(client));
+    Ok(next.run(request).await)
 }
 
 fn intel(state: &AppState) -> Result<&Arc<Intel>, AppError> {
@@ -60,11 +79,10 @@ fn intel(state: &AppState) -> Result<&Arc<Intel>, AppError> {
 
 async fn check_address(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    Extension(Client(client)): Extension<Client>,
     body: Bytes,
 ) -> Result<Json<check::CheckResponse>, AppError> {
     let intel = intel(&state)?;
-    let client = authorize(intel, &headers)?;
     // The parse error is not passed on: it could quote the request body.
     let request = serde_json::from_slice::<CheckRequest>(&body).map_err(|_| {
         AppError::bad_request(
@@ -82,7 +100,7 @@ async fn check_address(
         .collect::<Vec<_>>();
 
     tracing::info!(
-        client,
+        client = %client,
         purpose = request.purpose.as_str(),
         verdict = outcome.response.verdict.as_str(),
         reasons = ?reasons,
@@ -98,13 +116,12 @@ async fn check_address(
 
 async fn sending_health(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    Extension(Client(client)): Extension<Client>,
 ) -> Result<Json<health::SendingHealth>, AppError> {
     let intel = intel(&state)?;
-    let client = authorize(intel, &headers)?;
     let report = health::sending_health(&intel.pool, OffsetDateTime::now_utc()).await?;
     tracing::info!(
-        client,
+        client = %client,
         sender_domains = report.sender_domains.len(),
         "sending health read"
     );

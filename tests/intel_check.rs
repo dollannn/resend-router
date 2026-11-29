@@ -674,3 +674,71 @@ async fn request_and_address_size_limits() {
 
     app.cleanup().await;
 }
+
+#[tokio::test]
+async fn authentication_runs_before_the_body_is_read() {
+    let app = app().await;
+    let post = |token: Option<&'static str>, body: String| {
+        let mut request = app
+            .http
+            .post(format!("{}/v1/check", app.base_url))
+            .header("content-type", "application/json")
+            .body(body);
+        if let Some(token) = token {
+            request = request.bearer_auth(token);
+        }
+        request.send()
+    };
+
+    // Without a token, neither size nor content matters: 401.
+    let huge = format!(
+        r#"{{"address": "{}@customer.example", "purpose": "signup"}}"#,
+        "a".repeat(100 * 1024)
+    );
+    assert_eq!(
+        post(None, huge.clone()).await.unwrap().status().as_u16(),
+        401
+    );
+    assert_eq!(
+        post(None, "not json".to_string())
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        401
+    );
+
+    // With a token, a 100 KB address is refused by the body limit, quickly.
+    let started = Instant::now();
+    assert_eq!(
+        post(Some(CLIENT_TOKEN), huge)
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        413
+    );
+    assert!(started.elapsed() < Duration::from_secs(1));
+
+    app.cleanup().await;
+}
+
+#[tokio::test]
+async fn text_from_an_unparsable_address_is_never_returned() {
+    let app = app().await;
+
+    for address in [
+        "someone@secret part.example",
+        "someone@mailinator.com>",
+        "Name <someone@mailinator.com>",
+        "someone@",
+    ] {
+        let body = app.check(address, "signup").await;
+        assert_verdict(&body, "refuse", &["address_invalid"]);
+        assert_eq!(body["domain"]["name"], "", "{address}");
+        assert_eq!(body["domain"]["listed"], false, "{address}");
+    }
+    assert_eq!(app.dns.lookup_count(), 0);
+
+    app.cleanup().await;
+}

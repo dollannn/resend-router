@@ -48,7 +48,7 @@ pub fn app(state: AppState) -> Router {
         .route("/readyz", get(readyz))
         .route("/webhooks/resend", post(resend_webhook));
     if state.intel.is_some() {
-        router = router.merge(intel::http::routes());
+        router = router.merge(intel::http::routes(&state));
     }
 
     router

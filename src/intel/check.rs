@@ -2,7 +2,7 @@
 
 use super::{
     Intel,
-    address::{domain_part_lossy, parse_address},
+    address::{parse_address, valid_domain_part},
     dns::{DNS_TIME_LIMIT, MailRecords, assess},
     learning::{AddressState, DomainState, ManualAction, effective_domain_state},
     lists::lists,
@@ -68,7 +68,7 @@ pub async fn check(intel: &Intel, address: &str, purpose: Purpose) -> CheckOutco
     }
 
     let Some(normalized) = parse_address(address) else {
-        let name = domain_part_lossy(address);
+        let name = valid_domain_part(address);
         let listed = !name.is_empty() && lists().is_disposable(&name);
         return invalid(purpose, name, listed);
     };
