@@ -73,11 +73,14 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
             Some((name, value)) if name.starts_with("--") => (name, Some(value.to_string())),
             _ => (argument.as_str(), None),
         };
-        let mut value = |name: &str| {
-            inline
-                .clone()
-                .or_else(|| rest.next().cloned())
-                .ok_or_else(|| format!("{name} needs a value"))
+        // A value is never another option: `--reason --dry-run` must not become a real run
+        // with the reason "--dry-run".
+        let mut value = |name: &str| match inline.clone().or_else(|| rest.next().cloned()) {
+            Some(value) if value.starts_with("--") => Err(format!(
+                "{name} needs a value, not another option (quote a reason that starts with --)"
+            )),
+            Some(value) => Ok(value),
+            None => Err(format!("{name} needs a value")),
         };
         match name {
             "--reason" => reason = Some(value("--reason")?),
@@ -345,6 +348,35 @@ mod tests {
             other => panic!("{other:?}"),
         }
         assert_eq!(parse(&args(&["--help"])), Ok(Command::Help));
+    }
+
+    #[test]
+    fn an_option_is_never_taken_as_a_value() {
+        // Round 6, M2: this used to run for real with the reason "--dry-run".
+        for list in [
+            &[
+                "forget-bounces",
+                "--from",
+                "2026-11-28T10:00:00Z",
+                "--to",
+                "2026-11-28T14:00:00Z",
+                "--reason",
+                "--dry-run",
+            ][..],
+            &["forget-address", "--reason", "--dry-run"],
+            &["forget-address", "--reason=--dry-run"],
+            &[
+                "forget-bounces",
+                "--from",
+                "--to",
+                "2026-11-28T14:00:00Z",
+                "--reason",
+                "x",
+            ],
+        ] {
+            let error = parse(&args(list)).unwrap_err();
+            assert!(error.contains("not another option"), "{list:?}: {error}");
+        }
     }
 
     #[test]
