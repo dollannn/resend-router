@@ -2,6 +2,7 @@ use crate::{
     config::Config,
     db::{Db, EnqueueOutcome},
     error::AppError,
+    intel::{self, Intel},
     resend::{parse_event_for_routing, verify_webhook_signature},
     router::RouteMatcher,
 };
@@ -20,20 +21,37 @@ pub struct AppState {
     pub config: Arc<Config>,
     pub db: Db,
     pub routes: Arc<RouteMatcher>,
+    /// Email intelligence; `None` unless configured.
+    pub intel: Option<Arc<Intel>>,
 }
 
 impl AppState {
     pub fn new(config: Arc<Config>, db: Db) -> Self {
         let routes = Arc::new(RouteMatcher::new(config.destinations.clone()));
-        Self { config, db, routes }
+        Self {
+            config,
+            db,
+            routes,
+            intel: None,
+        }
+    }
+
+    pub fn with_intel(mut self, intel: Option<Arc<Intel>>) -> Self {
+        self.intel = intel;
+        self
     }
 }
 
 pub fn app(state: AppState) -> Router {
-    Router::new()
+    let mut router = Router::new()
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
-        .route("/webhooks/resend", post(resend_webhook))
+        .route("/webhooks/resend", post(resend_webhook));
+    if state.intel.is_some() {
+        router = router.merge(intel::http::routes());
+    }
+
+    router
         .layer(TimeoutLayer::with_status_code(
             StatusCode::REQUEST_TIMEOUT,
             std::time::Duration::from_secs(30),
@@ -63,7 +81,22 @@ async fn resend_webhook(
         &body,
     )?;
 
-    let event = parse_event_for_routing(&body)?;
+    // Route first, exactly as without intelligence; facts are recorded only afterwards and
+    // their failure is logged, never returned.
+    let status = route_webhook(&state, &headers, &body).await?;
+    if let Some(intel) = &state.intel {
+        intel.record_webhook(&headers, &body).await;
+    }
+
+    Ok(status)
+}
+
+async fn route_webhook(
+    state: &AppState,
+    headers: &HeaderMap,
+    body: &Bytes,
+) -> Result<StatusCode, AppError> {
+    let event = parse_event_for_routing(body)?;
     let destinations = state.routes.match_destinations(&event);
 
     if destinations.is_empty() {
@@ -84,8 +117,8 @@ async fn resend_webhook(
     let enqueue_outcome = state
         .db
         .enqueue_event(
-            &headers,
-            &body,
+            headers,
+            body,
             &event,
             &destinations,
             state.config.retry_window(),

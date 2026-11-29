@@ -1,10 +1,18 @@
-use resend_router::{config::Config, db::Db, delivery, error::AppResult, web};
+use resend_router::{
+    config::Config,
+    db::{Db, migrator},
+    delivery,
+    error::{AppError, AppResult},
+    intel::{Intel, dns::HickoryMailDns, lists::lists},
+    maintenance, web,
+};
 use sqlx::postgres::PgPoolOptions;
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 use tokio::{net::TcpListener, sync::watch};
 use tracing_subscriber::EnvFilter;
 
-static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
+/// The intelligence pool gives up quickly rather than queueing behind a busy database.
+const INTEL_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[tokio::main]
 async fn main() -> AppResult<()> {
@@ -15,15 +23,16 @@ async fn main() -> AppResult<()> {
         .max_connections(config.database_max_connections)
         .connect(&config.database_url)
         .await?;
-    MIGRATOR.run(&pool).await?;
+    migrator().run(&pool).await?;
 
     let db = Db::new(pool);
     let client = reqwest::Client::builder()
         .timeout(config.delivery_timeout())
         .redirect(reqwest::redirect::Policy::none())
         .build()?;
+    let intel = build_intel(&config)?;
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
-    let mut worker_handles = Vec::with_capacity(config.delivery_worker_count);
+    let mut worker_handles = Vec::with_capacity(config.delivery_worker_count + 1);
 
     for worker_index in 0..config.delivery_worker_count {
         worker_handles.push(tokio::spawn(delivery::run_worker(
@@ -35,12 +44,22 @@ async fn main() -> AppResult<()> {
         )));
     }
 
+    if maintenance::is_needed(&config) {
+        worker_handles.push(tokio::spawn(maintenance::run(
+            db.clone(),
+            Arc::clone(&config),
+            intel.clone(),
+            client.clone(),
+            shutdown_rx.clone(),
+        )));
+    }
+
     let listener = TcpListener::bind(config.server_bind).await?;
     tracing::info!(bind = %config.server_bind, "resend-router listening");
 
     axum::serve(
         listener,
-        web::app(web::AppState::new(Arc::clone(&config), db)),
+        web::app(web::AppState::new(Arc::clone(&config), db).with_intel(intel)),
     )
     .with_graceful_shutdown(shutdown_signal(shutdown_tx.clone()))
     .await?;
@@ -58,6 +77,34 @@ async fn main() -> AppResult<()> {
     }
 
     Ok(())
+}
+
+fn build_intel(config: &Config) -> AppResult<Option<Arc<Intel>>> {
+    let Some(intel_config) = &config.intel else {
+        tracing::info!("email intelligence disabled (INTEL_HASH_KEY not set)");
+        return Ok(None);
+    };
+
+    let pool = PgPoolOptions::new()
+        .max_connections(intel_config.database_max_connections)
+        .acquire_timeout(INTEL_ACQUIRE_TIMEOUT)
+        .connect_lazy(&config.database_url)?;
+    let dns = HickoryMailDns::new()
+        .map_err(|error| AppError::config(format!("cannot create DNS resolver: {error}")))?;
+
+    tracing::info!(
+        clients = intel_config.clients.len(),
+        alert_webhook = intel_config.alert_webhook_url.is_some(),
+        disposable_domains = lists().disposable_count(),
+        mailbox_providers = lists().provider_count(),
+        "email intelligence enabled"
+    );
+
+    Ok(Some(Arc::new(Intel::new(
+        intel_config,
+        pool,
+        Arc::new(dns),
+    ))))
 }
 
 fn init_tracing() {

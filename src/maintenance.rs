@@ -1,0 +1,122 @@
+//! Background work that is not delivery: the one-time intelligence backfill, the sending
+//! health check, and event retention. Started only when one of them is configured.
+
+use crate::{
+    config::Config,
+    db::Db,
+    intel::{
+        Intel,
+        backfill::{self, BackfillResult},
+        health,
+    },
+    retention,
+};
+use std::{sync::Arc, time::Duration};
+use time::OffsetDateTime;
+use tokio::{sync::watch, time::Instant};
+
+/// How often the sending health check runs.
+pub const HEALTH_CHECK_INTERVAL: Duration = Duration::from_secs(5 * 60);
+/// How often retention runs.
+pub const RETENTION_INTERVAL: Duration = Duration::from_secs(60 * 60);
+
+pub fn is_needed(config: &Config) -> bool {
+    config.intel.is_some() || config.event_retention_days.is_some()
+}
+
+pub async fn run(
+    db: Db,
+    config: Arc<Config>,
+    intel: Option<Arc<Intel>>,
+    client: reqwest::Client,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    tracing::info!(
+        intel = intel.is_some(),
+        event_retention_days = config.event_retention_days,
+        "maintenance task started"
+    );
+    // Retention must not delete events before the backfill has read them.
+    let mut backfilled = intel.is_none();
+    let mut last_retention: Option<Instant> = None;
+
+    loop {
+        if *shutdown.borrow() {
+            break;
+        }
+
+        if let Some(intel) = &intel {
+            if !backfilled {
+                backfilled = run_backfill(intel, &shutdown).await;
+            }
+
+            match health::run_alert_check(
+                intel,
+                &client,
+                &config.router_signing_secret,
+                OffsetDateTime::now_utc(),
+            )
+            .await
+            {
+                Ok(raised) => tracing::debug!(raised, "sending health check finished"),
+                Err(error) => tracing::error!(%error, "sending health check failed"),
+            }
+        }
+
+        if let Some(days) = config.event_retention_days
+            && backfilled
+            && last_retention.is_none_or(|at| at.elapsed() >= RETENTION_INTERVAL)
+        {
+            last_retention = Some(Instant::now());
+            match retention::delete_finished_events(
+                db.pool(),
+                time::Duration::days(i64::from(days)),
+                OffsetDateTime::now_utc(),
+            )
+            .await
+            {
+                Ok(deleted) => tracing::info!(
+                    deleted_events = deleted,
+                    event_retention_days = days,
+                    "event retention finished"
+                ),
+                Err(error) => tracing::error!(%error, "event retention failed"),
+            }
+        }
+
+        tokio::select! {
+            _ = tokio::time::sleep(HEALTH_CHECK_INTERVAL) => {}
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow() {
+                    break;
+                }
+            }
+        }
+    }
+
+    tracing::info!("maintenance task stopped");
+}
+
+async fn run_backfill(intel: &Intel, shutdown: &watch::Receiver<bool>) -> bool {
+    match backfill::backfill_once(intel, shutdown).await {
+        Ok(BackfillResult::AlreadyDone) => true,
+        Ok(BackfillResult::Completed {
+            events_scanned,
+            facts_recorded,
+            unparsable,
+        }) => {
+            tracing::info!(
+                events_scanned,
+                facts_recorded,
+                unparsable,
+                "email intelligence backfill finished"
+            );
+            true
+        }
+        Ok(BackfillResult::Interrupted) => false,
+        Err(error) => {
+            tracing::error!(%error, "email intelligence backfill failed; will retry");
+            false
+        }
+    }
+}

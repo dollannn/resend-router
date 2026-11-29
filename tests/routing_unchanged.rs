@@ -1,0 +1,269 @@
+//! Constraint 1: a matched event is forwarded exactly as before, with or without intelligence.
+//! Constraint 2: intelligence failures never block routing.
+//! Constraint 3: without the new configuration nothing new happens.
+
+mod common;
+
+use base64::{Engine as _, engine::general_purpose};
+use common::{AppOptions, ROUTER_SECRET, destination, spawn_app, spawn_capture};
+use hmac::{Hmac, Mac};
+use resend_router::{db::Db, delivery};
+use sha2::Sha256;
+use sqlx::postgres::PgPoolOptions;
+use std::{sync::Arc, time::Duration};
+use tokio::sync::watch;
+use uuid::Uuid;
+
+/// Raw bytes with odd spacing, key order, escapes and non-ASCII, so any re-serialisation shows.
+const RAW_BODY: &[u8] = b"{\"type\":\"email.delivered\",   \"created_at\":\"2026-11-29T10:00:00.000Z\",\n \"data\":{\"to\":[\"Person <person@customer.example>\"],\"from\":\"Routed <hello@routed.example>\",\"email_id\":\"email_routing_test\",\"subject\":\"R\xc3\xa4ksm\xc3\xb6rg\xc3\xa5s \\u00e5\",\"n\":1.50}}";
+
+/// Exactly the headers a forwarded delivery carries.
+const FORWARDED_HEADERS: [&str; 10] = [
+    "accept",
+    "content-length",
+    "content-type",
+    "host",
+    "user-agent",
+    "x-resend-router-attempt",
+    "x-resend-router-delivery-id",
+    "x-resend-router-destination",
+    "x-resend-router-event-id",
+    "x-resend-router-signature",
+];
+
+struct Forwarded {
+    body: Vec<u8>,
+    header_names: Vec<String>,
+    content_type: String,
+    user_agent: String,
+    attempt: String,
+    destination: String,
+    event_id: String,
+    delivery_id: String,
+    timestamp: String,
+    signature: String,
+    stored_event_ids: Vec<Uuid>,
+}
+
+async fn forward_once(intel: bool) -> Forwarded {
+    let capture = spawn_capture().await;
+    let app = spawn_app(AppOptions {
+        destinations: vec![destination("main-app", &capture.url, "routed.example")],
+        intel,
+        ..AppOptions::default()
+    })
+    .await;
+
+    let status = app.post_webhook("msg_routing_test", RAW_BODY).await;
+    assert_eq!(status.as_u16(), 202);
+
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let worker = tokio::spawn(delivery::run_worker(
+        Db::new(app.db.pool.clone()),
+        Arc::clone(&app.config),
+        reqwest::Client::new(),
+        0,
+        shutdown_rx,
+    ));
+    let captured = capture.wait_for(1).await;
+    let _ = shutdown_tx.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(5), worker).await;
+
+    let request = &captured[0];
+    let header = |name: &str| {
+        request
+            .headers
+            .get(name)
+            .unwrap_or_else(|| panic!("missing {name}"))
+            .to_str()
+            .unwrap()
+            .to_string()
+    };
+    let mut header_names = request
+        .headers
+        .keys()
+        .map(|name| name.as_str().to_string())
+        .collect::<Vec<_>>();
+    header_names.sort();
+    header_names.retain(|name| name != "x-resend-router-timestamp");
+
+    let stored_event_ids =
+        sqlx::query_scalar::<_, Uuid>("SELECT id FROM webhook_events ORDER BY received_at")
+            .fetch_all(&app.db.pool)
+            .await
+            .unwrap();
+
+    let forwarded = Forwarded {
+        body: request.body.to_vec(),
+        header_names,
+        content_type: header("content-type"),
+        user_agent: header("user-agent"),
+        attempt: header("x-resend-router-attempt"),
+        destination: header("x-resend-router-destination"),
+        event_id: header("x-resend-router-event-id"),
+        delivery_id: header("x-resend-router-delivery-id"),
+        timestamp: header("x-resend-router-timestamp"),
+        signature: header("x-resend-router-signature"),
+        stored_event_ids,
+    };
+
+    capture.stop();
+    app.cleanup().await;
+    forwarded
+}
+
+/// The documented signature, computed here independently of `signing::sign_delivery`:
+/// base64(hmac_sha256(ROUTER_SIGNING_SECRET, "{timestamp}.{delivery_id}.{event_id}.{destination}.{attempt}.{raw_body}"))
+fn expected_signature(forwarded: &Forwarded) -> String {
+    let mut signed = format!(
+        "{}.{}.{}.{}.{}.",
+        forwarded.timestamp,
+        forwarded.delivery_id,
+        forwarded.event_id,
+        forwarded.destination,
+        forwarded.attempt
+    )
+    .into_bytes();
+    signed.extend_from_slice(RAW_BODY);
+
+    let mut mac = Hmac::<Sha256>::new_from_slice(ROUTER_SECRET.as_bytes()).unwrap();
+    mac.update(&signed);
+    format!(
+        "v1,{}",
+        general_purpose::STANDARD.encode(mac.finalize().into_bytes())
+    )
+}
+
+#[tokio::test]
+async fn forwarded_bytes_and_signature_input_are_unchanged() {
+    let without_intel = forward_once(false).await;
+    let with_intel = forward_once(true).await;
+
+    for forwarded in [&without_intel, &with_intel] {
+        assert_eq!(
+            forwarded.body, RAW_BODY,
+            "body must be the raw Resend bytes"
+        );
+        assert_eq!(forwarded.signature, expected_signature(forwarded));
+        assert_eq!(forwarded.header_names, FORWARDED_HEADERS);
+        assert_eq!(forwarded.content_type, "application/json");
+        assert_eq!(forwarded.user_agent, "resend-router/0.1.0");
+        assert_eq!(forwarded.attempt, "1");
+        assert_eq!(forwarded.destination, "main-app");
+        assert_eq!(forwarded.stored_event_ids.len(), 1);
+        assert_eq!(
+            forwarded.event_id,
+            forwarded.stored_event_ids[0].to_string()
+        );
+    }
+
+    assert_eq!(without_intel.body, with_intel.body);
+    assert_eq!(without_intel.header_names, with_intel.header_names);
+}
+
+#[tokio::test]
+async fn intelligence_failure_does_not_block_routing() {
+    // An intelligence pool that cannot connect: every fact write fails.
+    let broken_pool = PgPoolOptions::new()
+        .acquire_timeout(Duration::from_millis(300))
+        .connect_lazy("postgres://nobody:nothing@127.0.0.1:1/none")
+        .unwrap();
+    let app = spawn_app(AppOptions {
+        intel_pool: Some(broken_pool),
+        ..AppOptions::default()
+    })
+    .await;
+
+    let matched = common::event_body(
+        "email.bounced",
+        "Routed <hello@routed.example>",
+        "someone@customer.example",
+        Some("Permanent"),
+    );
+    let unmatched = common::event_body(
+        "email.bounced",
+        "Other <hello@other.example>",
+        "someone@customer.example",
+        Some("Permanent"),
+    );
+
+    assert_eq!(
+        app.post_webhook("msg_matched", &matched).await.as_u16(),
+        202
+    );
+    assert_eq!(
+        app.post_webhook("msg_unmatched", &unmatched).await.as_u16(),
+        204
+    );
+    assert_eq!(app.db.count("SELECT count(*) FROM webhook_events").await, 1);
+    assert_eq!(
+        app.db
+            .count("SELECT count(*) FROM delivery_jobs WHERE status = 'queued'")
+            .await,
+        1
+    );
+
+    // The check endpoint fails open as well.
+    let body = app.check("someone@customer.example", "signup").await;
+    assert_eq!(body["verdict"], "allow");
+    assert_eq!(common::reasons(&body), vec!["domain_unknown"]);
+
+    app.cleanup().await;
+}
+
+#[tokio::test]
+async fn unmatched_events_leave_facts_but_no_raw_body() {
+    let app = spawn_app(AppOptions::default()).await;
+    let body = common::event_body(
+        "email.delivered",
+        "Stable <hello@stable.example>",
+        "someone@customer.example",
+        None,
+    );
+
+    assert_eq!(app.post_webhook("msg_unmatched", &body).await.as_u16(), 204);
+    assert_eq!(app.db.count("SELECT count(*) FROM webhook_events").await, 0);
+    assert_eq!(app.db.count("SELECT count(*) FROM intel_facts").await, 1);
+
+    app.cleanup().await;
+}
+
+#[tokio::test]
+async fn without_intel_configuration_nothing_new_happens() {
+    let app = spawn_app(AppOptions {
+        intel: false,
+        ..AppOptions::default()
+    })
+    .await;
+    let body = common::event_body(
+        "email.bounced",
+        "Routed <hello@routed.example>",
+        "someone@customer.example",
+        Some("Permanent"),
+    );
+
+    assert_eq!(app.post_webhook("msg_off", &body).await.as_u16(), 202);
+    assert_eq!(app.db.count("SELECT count(*) FROM intel_facts").await, 0);
+    assert_eq!(
+        app.db.count("SELECT count(*) FROM intel_addresses").await,
+        0
+    );
+
+    let (status, _) = app
+        .check_with_token(
+            Some(common::CLIENT_TOKEN),
+            "someone@customer.example",
+            "signup",
+        )
+        .await;
+    assert_eq!(status.as_u16(), 404);
+    let health = app
+        .http
+        .get(format!("{}/v1/health/sending", app.base_url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(health.status().as_u16(), 404);
+
+    app.cleanup().await;
+}

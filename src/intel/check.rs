@@ -1,0 +1,227 @@
+//! `/v1/check`: judge an address before a product mails it.
+
+use super::{
+    Intel,
+    address::{domain_part_lossy, parse_address},
+    dns::{DNS_TIME_LIMIT, assess},
+    learning::{AddressState, DomainState, ManualAction, effective_domain_state},
+    lists::lists,
+    store::{self, CachedDns},
+    verdict::{DnsOutcome, Evidence, Purpose, Reason, Verdict, decide, reasons},
+};
+use crate::error::AppResult;
+use serde::Serialize;
+use std::time::Duration;
+use time::OffsetDateTime;
+
+/// Limit for everything after authentication, so the call answers within 3 seconds.
+pub const CHECK_TIME_LIMIT: Duration = Duration::from_millis(2_700);
+/// Successful mail-record lookups are reused for a day.
+pub const DNS_CACHE_TTL: time::Duration = time::Duration::days(1);
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CheckResponse {
+    pub verdict: Verdict,
+    pub reasons: Vec<Reason>,
+    pub address: AddressSummary,
+    pub domain: DomainSummary,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct AddressSummary {
+    pub known: bool,
+    pub delivered: i64,
+    pub hard_bounces: i64,
+    pub complaints: i64,
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub last_hard_bounce_at: Option<OffsetDateTime>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DomainSummary {
+    pub name: String,
+    pub state: DomainState,
+    pub listed: bool,
+    pub delivered: i64,
+    pub hard_bounces: i64,
+}
+
+/// The answer plus what the log line needs.
+#[derive(Debug, Clone)]
+pub struct CheckOutcome {
+    pub response: CheckResponse,
+    /// `skipped`, `cache`, `lookup`, `failed`, `timeout` or `not_reached`.
+    pub dns: &'static str,
+    /// Set when the answer is the fail-open fallback.
+    pub degraded: Option<&'static str>,
+}
+
+pub async fn check(intel: &Intel, address: &str, purpose: Purpose) -> CheckOutcome {
+    let Some(normalized) = parse_address(address) else {
+        let name = domain_part_lossy(address);
+        let listed = !name.is_empty() && lists().is_disposable(&name);
+        let reasons = vec![Reason::AddressInvalid];
+        return CheckOutcome {
+            response: CheckResponse {
+                verdict: decide(purpose, &reasons),
+                reasons,
+                address: AddressSummary::default(),
+                domain: unknown_domain(name, listed),
+            },
+            dns: "skipped",
+            degraded: None,
+        };
+    };
+
+    let domain = normalized.domain().to_string();
+    let hash = intel.hasher.hash(&normalized);
+
+    match tokio::time::timeout(CHECK_TIME_LIMIT, evaluate(intel, &hash, &domain, purpose)).await {
+        Ok(Ok(outcome)) => outcome,
+        Ok(Err(error)) => {
+            tracing::error!(%error, domain, "intel check failed; answering allow with domain_unknown");
+            fallback(domain, "error")
+        }
+        Err(_) => {
+            tracing::warn!(
+                domain,
+                limit_ms = CHECK_TIME_LIMIT.as_millis() as u64,
+                "intel check timed out; answering allow with domain_unknown"
+            );
+            fallback(domain, "timeout")
+        }
+    }
+}
+
+async fn evaluate(
+    intel: &Intel,
+    hash: &str,
+    domain: &str,
+    purpose: Purpose,
+) -> AppResult<CheckOutcome> {
+    let stored = store::load_evidence(&intel.pool, hash, domain).await?;
+    let listed = lists().is_disposable(domain);
+    let learned = stored
+        .domain
+        .as_ref()
+        .map(|record| record.learned_state(lists().is_provider(domain)))
+        .unwrap_or(DomainState::Ok);
+    let (state, _) = effective_domain_state(stored.manual, listed, learned);
+
+    let (dns, dns_source) = if stored.manual == Some(ManualAction::Allow) {
+        (DnsOutcome::Skipped, "skipped")
+    } else {
+        resolve_dns(intel, domain, stored.dns).await
+    };
+
+    let evidence = Evidence {
+        address_bounced: stored
+            .address
+            .as_ref()
+            .is_some_and(|address| address.state == AddressState::Bounced),
+        address_complained: stored
+            .address
+            .as_ref()
+            .is_some_and(|address| address.state == AddressState::Complained),
+        manual: stored.manual,
+        listed,
+        learned_state: learned,
+        dns,
+    };
+    let reasons = reasons(&evidence);
+
+    let address = stored
+        .address
+        .map(|address| AddressSummary {
+            known: true,
+            delivered: address.delivered,
+            hard_bounces: address.hard_bounces,
+            complaints: address.complaints,
+            last_hard_bounce_at: address.last_hard_bounce_at.map(truncate_to_seconds),
+        })
+        .unwrap_or_default();
+    let (domain_delivered, domain_hard_bounces) = stored
+        .domain
+        .map(|record| (record.delivered, record.hard_bounces))
+        .unwrap_or((0, 0));
+
+    Ok(CheckOutcome {
+        response: CheckResponse {
+            verdict: decide(purpose, &reasons),
+            reasons,
+            address,
+            domain: DomainSummary {
+                name: domain.to_string(),
+                state,
+                listed,
+                delivered: domain_delivered,
+                hard_bounces: domain_hard_bounces,
+            },
+        },
+        dns: dns_source,
+        degraded: None,
+    })
+}
+
+async fn resolve_dns(
+    intel: &Intel,
+    domain: &str,
+    cached: Option<CachedDns>,
+) -> (DnsOutcome, &'static str) {
+    let now = OffsetDateTime::now_utc();
+    if let Some(cached) = cached
+        && now - cached.checked_at < DNS_CACHE_TTL
+    {
+        return (DnsOutcome::Known(assess(domain, &cached.records)), "cache");
+    }
+
+    match tokio::time::timeout(DNS_TIME_LIMIT, intel.dns.lookup(domain)).await {
+        Ok(Ok(records)) => {
+            if let Err(error) = store::save_dns(&intel.pool, domain, now, &records).await {
+                tracing::warn!(%error, domain, "failed to cache mail records");
+            }
+            (DnsOutcome::Known(assess(domain, &records)), "lookup")
+        }
+        Ok(Err(error)) => {
+            tracing::info!(%error, domain, "mail record lookup failed; domain_unknown");
+            (DnsOutcome::Unknown, "failed")
+        }
+        Err(_) => {
+            tracing::info!(
+                domain,
+                limit_ms = DNS_TIME_LIMIT.as_millis() as u64,
+                "mail record lookup timed out; domain_unknown"
+            );
+            (DnsOutcome::Unknown, "timeout")
+        }
+    }
+}
+
+fn fallback(domain: String, why: &'static str) -> CheckOutcome {
+    let listed = lists().is_disposable(&domain);
+    CheckOutcome {
+        response: CheckResponse {
+            verdict: Verdict::Allow,
+            reasons: vec![Reason::DomainUnknown],
+            address: AddressSummary::default(),
+            domain: unknown_domain(domain, listed),
+        },
+        dns: "not_reached",
+        degraded: Some(why),
+    }
+}
+
+fn unknown_domain(name: String, listed: bool) -> DomainSummary {
+    let (state, _) = effective_domain_state(None, listed, DomainState::Ok);
+    DomainSummary {
+        name,
+        state,
+        listed,
+        delivered: 0,
+        hard_bounces: 0,
+    }
+}
+
+fn truncate_to_seconds(at: OffsetDateTime) -> OffsetDateTime {
+    at.replace_nanosecond(0).unwrap_or(at)
+}

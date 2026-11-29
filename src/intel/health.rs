@@ -1,0 +1,424 @@
+//! Sending health per sender domain, and the alert check that watches it.
+//!
+//! Rates use `sends = max(sent, delivered + hard_bounces)` as denominator, so they stay
+//! meaningful if the Resend webhook is not subscribed to `email.sent`.
+
+use super::Intel;
+use crate::{delivery::USER_AGENT, error::AppResult, signing::sign_delivery};
+use serde::Serialize;
+use sqlx::{FromRow, PgPool};
+use std::collections::BTreeMap;
+use time::{Date, OffsetDateTime, UtcOffset};
+use uuid::Uuid;
+
+/// Alerts need at least this many sends in the window.
+pub const MIN_SENDS_FOR_ALERT: i64 = 20;
+/// Alert when the hard-bounce rate is above this (Resend's own limit is about 4%).
+pub const HARD_BOUNCE_RATE_ALERT: f64 = 0.02;
+/// Alert when the complaint rate is above this (Resend's own limit is about 0.1%).
+pub const COMPLAINT_RATE_ALERT: f64 = 0.0005;
+/// The alert window, in UTC days including today.
+pub const ALERT_WINDOW_DAYS: i64 = 7;
+/// `x-resend-router-destination` of an alert POST.
+pub const ALERT_DESTINATION: &str = "sending-health-alert";
+/// An unconfirmed alert POST is tried again after this long.
+const ALERT_RETRY_AFTER_MINUTES: i64 = 4;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize)]
+pub struct WindowStats {
+    pub sent: i64,
+    pub delivered: i64,
+    pub hard_bounces: i64,
+    pub complaints: i64,
+    pub sends: i64,
+    pub hard_bounce_rate: Option<f64>,
+    pub complaint_rate: Option<f64>,
+}
+
+impl WindowStats {
+    pub fn new(sent: i64, delivered: i64, hard_bounces: i64, complaints: i64) -> Self {
+        let sends = sent.max(delivered + hard_bounces);
+        let rate = |count: i64| (sends > 0).then(|| count as f64 / sends as f64);
+        Self {
+            sent,
+            delivered,
+            hard_bounces,
+            complaints,
+            sends,
+            hard_bounce_rate: rate(hard_bounces),
+            complaint_rate: rate(complaints),
+        }
+    }
+
+    pub fn exceeds_thresholds(&self) -> bool {
+        self.sends >= MIN_SENDS_FOR_ALERT
+            && (self.hard_bounce_rate.unwrap_or(0.0) > HARD_BOUNCE_RATE_ALERT
+                || self.complaint_rate.unwrap_or(0.0) > COMPLAINT_RATE_ALERT)
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SenderHealth {
+    pub sender_domain: String,
+    pub last_24h: WindowStats,
+    pub last_7d: WindowStats,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Thresholds {
+    pub min_sends: i64,
+    pub hard_bounce_rate: f64,
+    pub complaint_rate: f64,
+    pub window_days: i64,
+}
+
+pub const THRESHOLDS: Thresholds = Thresholds {
+    min_sends: MIN_SENDS_FOR_ALERT,
+    hard_bounce_rate: HARD_BOUNCE_RATE_ALERT,
+    complaint_rate: COMPLAINT_RATE_ALERT,
+    window_days: ALERT_WINDOW_DAYS,
+};
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SendingHealth {
+    #[serde(with = "time::serde::rfc3339")]
+    pub generated_at: OffsetDateTime,
+    pub thresholds: Thresholds,
+    pub sender_domains: Vec<SenderHealth>,
+}
+
+#[derive(Debug, FromRow)]
+struct CountsRow {
+    sender_domain: String,
+    sent: i64,
+    delivered: i64,
+    hard_bounces: i64,
+    complaints: i64,
+}
+
+impl CountsRow {
+    fn stats(&self) -> WindowStats {
+        WindowStats::new(
+            self.sent,
+            self.delivered,
+            self.hard_bounces,
+            self.complaints,
+        )
+    }
+}
+
+fn utc_date(at: OffsetDateTime) -> Date {
+    at.to_offset(UtcOffset::UTC).date()
+}
+
+/// Per sender domain over the last `ALERT_WINDOW_DAYS` UTC days (today included).
+async fn seven_day_counts(pool: &PgPool, now: OffsetDateTime) -> AppResult<Vec<CountsRow>> {
+    let first_day = utc_date(now) - time::Duration::days(ALERT_WINDOW_DAYS - 1);
+    Ok(sqlx::query_as::<_, CountsRow>(
+        r#"
+        SELECT
+            sender_domain,
+            sum(sent)::bigint AS sent,
+            sum(delivered)::bigint AS delivered,
+            sum(hard_bounces)::bigint AS hard_bounces,
+            sum(complaints)::bigint AS complaints
+        FROM intel_sender_daily
+        WHERE day >= $1
+        GROUP BY sender_domain
+        ORDER BY sender_domain
+        "#,
+    )
+    .bind(first_day)
+    .fetch_all(pool)
+    .await?)
+}
+
+/// Exact last 24 hours, from the facts by the events' own time.
+async fn last_day_counts(pool: &PgPool, now: OffsetDateTime) -> AppResult<Vec<CountsRow>> {
+    Ok(sqlx::query_as::<_, CountsRow>(
+        r#"
+        SELECT
+            sender_domain,
+            count(*) FILTER (WHERE signal = 'sent') AS sent,
+            count(*) FILTER (WHERE signal = 'delivered') AS delivered,
+            count(*) FILTER (WHERE signal = 'hard_bounce') AS hard_bounces,
+            count(*) FILTER (WHERE signal = 'complaint') AS complaints
+        FROM intel_facts
+        WHERE occurred_at > $1
+          AND occurred_at <= $2
+          AND sender_domain IS NOT NULL
+          AND signal IN ('sent', 'delivered', 'hard_bounce', 'complaint')
+        GROUP BY sender_domain
+        ORDER BY sender_domain
+        "#,
+    )
+    .bind(now - time::Duration::hours(24))
+    .bind(now)
+    .fetch_all(pool)
+    .await?)
+}
+
+pub async fn sending_health(pool: &PgPool, now: OffsetDateTime) -> AppResult<SendingHealth> {
+    let mut domains: BTreeMap<String, SenderHealth> = BTreeMap::new();
+    let blank = |domain: &str| SenderHealth {
+        sender_domain: domain.to_string(),
+        last_24h: WindowStats::new(0, 0, 0, 0),
+        last_7d: WindowStats::new(0, 0, 0, 0),
+    };
+
+    for row in seven_day_counts(pool, now).await? {
+        domains
+            .entry(row.sender_domain.clone())
+            .or_insert_with(|| blank(&row.sender_domain))
+            .last_7d = row.stats();
+    }
+    for row in last_day_counts(pool, now).await? {
+        domains
+            .entry(row.sender_domain.clone())
+            .or_insert_with(|| blank(&row.sender_domain))
+            .last_24h = row.stats();
+    }
+
+    Ok(SendingHealth {
+        generated_at: now.replace_nanosecond(0).unwrap_or(now),
+        thresholds: THRESHOLDS,
+        sender_domains: domains.into_values().collect(),
+    })
+}
+
+#[derive(Debug, Clone, FromRow)]
+struct AlertRow {
+    id: Uuid,
+    sender_domain: String,
+    day: Date,
+    sends: i64,
+    delivered: i64,
+    hard_bounces: i64,
+    complaints: i64,
+    hard_bounce_rate: f64,
+    complaint_rate: f64,
+}
+
+#[derive(Debug, Serialize)]
+struct AlertPayload<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    id: String,
+    day: String,
+    sender_domain: &'a str,
+    window_days: i64,
+    sends: i64,
+    delivered: i64,
+    hard_bounces: i64,
+    complaints: i64,
+    hard_bounce_rate: f64,
+    complaint_rate: f64,
+    thresholds: Thresholds,
+}
+
+/// Records at most one alert per sender domain and UTC day (logged once, at `error`), and
+/// POSTs unconfirmed alerts to `ALERT_WEBHOOK_URL` when it is set.
+pub async fn run_alert_check(
+    intel: &Intel,
+    client: &reqwest::Client,
+    signing_secret: &str,
+    now: OffsetDateTime,
+) -> AppResult<usize> {
+    let today = utc_date(now);
+    let mut raised = 0;
+
+    for row in seven_day_counts(&intel.pool, now).await? {
+        let stats = row.stats();
+        if !stats.exceeds_thresholds() {
+            continue;
+        }
+
+        let inserted = sqlx::query_scalar::<_, Uuid>(
+            r#"
+            INSERT INTO intel_health_alerts (
+                id, sender_domain, day, sends, delivered, hard_bounces, complaints,
+                hard_bounce_rate, complaint_rate, created_at
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+            ON CONFLICT (sender_domain, day) DO NOTHING
+            RETURNING id
+            "#,
+        )
+        .bind(Uuid::new_v4())
+        .bind(&row.sender_domain)
+        .bind(today)
+        .bind(stats.sends)
+        .bind(stats.delivered)
+        .bind(stats.hard_bounces)
+        .bind(stats.complaints)
+        .bind(stats.hard_bounce_rate.unwrap_or(0.0))
+        .bind(stats.complaint_rate.unwrap_or(0.0))
+        .bind(now)
+        .fetch_optional(&intel.pool)
+        .await?;
+
+        if inserted.is_some() {
+            raised += 1;
+            tracing::error!(
+                sender_domain = %row.sender_domain,
+                window_days = ALERT_WINDOW_DAYS,
+                sends = stats.sends,
+                sent = stats.sent,
+                delivered = stats.delivered,
+                hard_bounces = stats.hard_bounces,
+                complaints = stats.complaints,
+                hard_bounce_rate = stats.hard_bounce_rate.unwrap_or(0.0),
+                complaint_rate = stats.complaint_rate.unwrap_or(0.0),
+                hard_bounce_rate_limit = HARD_BOUNCE_RATE_ALERT,
+                complaint_rate_limit = COMPLAINT_RATE_ALERT,
+                "sending health threshold exceeded"
+            );
+        }
+    }
+
+    if let Some(url) = &intel.alert_webhook_url {
+        notify_pending(intel, client, url, signing_secret, today).await?;
+    }
+
+    Ok(raised)
+}
+
+async fn notify_pending(
+    intel: &Intel,
+    client: &reqwest::Client,
+    url: &str,
+    signing_secret: &str,
+    today: Date,
+) -> AppResult<()> {
+    let pending = sqlx::query_as::<_, AlertRow>(
+        r#"
+        UPDATE intel_health_alerts
+        SET notify_attempted_at = now()
+        WHERE id IN (
+            SELECT id
+            FROM intel_health_alerts
+            WHERE notified_at IS NULL
+              AND day >= $1
+              AND (
+                  notify_attempted_at IS NULL
+                  OR notify_attempted_at < now() - ($2::double precision * interval '1 minute')
+              )
+            FOR UPDATE SKIP LOCKED
+        )
+        RETURNING id, sender_domain, day, sends, delivered, hard_bounces, complaints,
+                  hard_bounce_rate, complaint_rate
+        "#,
+    )
+    .bind(today - time::Duration::days(1))
+    .bind(ALERT_RETRY_AFTER_MINUTES as f64)
+    .fetch_all(&intel.pool)
+    .await?;
+
+    for alert in pending {
+        match post_alert(client, url, signing_secret, &alert).await {
+            Ok(status) if status.is_success() => {
+                sqlx::query("UPDATE intel_health_alerts SET notified_at = now() WHERE id = $1")
+                    .bind(alert.id)
+                    .execute(&intel.pool)
+                    .await?;
+                tracing::info!(
+                    alert_id = %alert.id,
+                    sender_domain = %alert.sender_domain,
+                    status = status.as_u16(),
+                    "sending health alert delivered"
+                );
+            }
+            Ok(status) => tracing::warn!(
+                alert_id = %alert.id,
+                sender_domain = %alert.sender_domain,
+                status = status.as_u16(),
+                "sending health alert webhook refused; will retry"
+            ),
+            Err(error) => tracing::warn!(
+                alert_id = %alert.id,
+                sender_domain = %alert.sender_domain,
+                %error,
+                "sending health alert webhook failed; will retry"
+            ),
+        }
+    }
+
+    Ok(())
+}
+
+async fn post_alert(
+    client: &reqwest::Client,
+    url: &str,
+    signing_secret: &str,
+    alert: &AlertRow,
+) -> Result<reqwest::StatusCode, reqwest::Error> {
+    let id = alert.id.to_string();
+    let payload = AlertPayload {
+        kind: "sending_health.threshold_exceeded",
+        id: id.clone(),
+        day: alert.day.to_string(),
+        sender_domain: &alert.sender_domain,
+        window_days: ALERT_WINDOW_DAYS,
+        sends: alert.sends,
+        delivered: alert.delivered,
+        hard_bounces: alert.hard_bounces,
+        complaints: alert.complaints,
+        hard_bounce_rate: alert.hard_bounce_rate,
+        complaint_rate: alert.complaint_rate,
+        thresholds: THRESHOLDS,
+    };
+    let body = serde_json::to_vec(&payload).expect("alert payload serialises");
+    let timestamp = OffsetDateTime::now_utc().unix_timestamp().to_string();
+    let attempt = 1;
+    let signature = sign_delivery(
+        signing_secret,
+        &timestamp,
+        &id,
+        &id,
+        ALERT_DESTINATION,
+        attempt,
+        &body,
+    );
+
+    let response = client
+        .post(url)
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .header(reqwest::header::USER_AGENT, USER_AGENT)
+        .header("x-resend-router-delivery-id", &id)
+        .header("x-resend-router-event-id", &id)
+        .header("x-resend-router-attempt", attempt.to_string())
+        .header("x-resend-router-destination", ALERT_DESTINATION)
+        .header("x-resend-router-timestamp", timestamp)
+        .header("x-resend-router-signature", signature)
+        .body(body)
+        .send()
+        .await?;
+
+    Ok(response.status())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::WindowStats;
+
+    #[test]
+    fn rates_and_thresholds() {
+        let quiet = WindowStats::new(19, 0, 19, 0);
+        assert!(!quiet.exceeds_thresholds(), "under the minimum sends");
+
+        let at_limit = WindowStats::new(100, 98, 2, 0);
+        assert_eq!(at_limit.hard_bounce_rate, Some(0.02));
+        assert!(!at_limit.exceeds_thresholds(), "2% is not above 2%");
+
+        assert!(WindowStats::new(100, 97, 3, 0).exceeds_thresholds());
+        assert!(WindowStats::new(1000, 1000, 0, 1).exceeds_thresholds());
+        assert!(!WindowStats::new(2000, 2000, 0, 1).exceeds_thresholds());
+    }
+
+    #[test]
+    fn sends_fall_back_when_sent_events_are_missing() {
+        let stats = WindowStats::new(0, 30, 3, 0);
+        assert_eq!(stats.sends, 33);
+        assert!(stats.exceeds_thresholds());
+        assert_eq!(WindowStats::new(0, 0, 0, 0).hard_bounce_rate, None);
+    }
+}

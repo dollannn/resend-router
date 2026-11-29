@@ -1,0 +1,395 @@
+//! What the intelligence tables hold: no clear addresses, backfill, retention, sending health.
+
+mod common;
+
+use base64::{Engine as _, engine::general_purpose};
+use common::{
+    AppOptions, CLIENT_TOKEN, ROUTER_SECRET, TestDb, destination, event_body, intel_config,
+    spawn_app, spawn_capture,
+};
+use hmac::{Hmac, Mac};
+use resend_router::{
+    config::DestinationConfig,
+    db::Db,
+    intel::{
+        Intel,
+        backfill::{self, BackfillResult},
+        health,
+    },
+    resend::parse_event_for_routing,
+    retention,
+};
+use serde_json::Value;
+use sha2::Sha256;
+use std::sync::Arc;
+use time::{Duration, OffsetDateTime};
+use tokio::sync::watch;
+use uuid::Uuid;
+
+const SENDER: &str = "Stable <noreply@stable.example>";
+const INTEL_TABLES: [&str; 8] = [
+    "intel_facts",
+    "intel_addresses",
+    "intel_domains",
+    "intel_sender_daily",
+    "intel_domain_dns",
+    "intel_manual_domains",
+    "intel_health_alerts",
+    "intel_backfill",
+];
+
+#[tokio::test]
+async fn no_address_is_stored_in_clear() {
+    let app = spawn_app(AppOptions::default()).await;
+    let local = "very.distinctive.person";
+    let address = format!("{local}@customer.example");
+
+    app.send_event("email.sent", SENDER, &address, None).await;
+    app.send_event(
+        "email.delivered",
+        SENDER,
+        &format!("Some One <{address}>"),
+        None,
+    )
+    .await;
+    app.send_event("email.bounced", SENDER, &address, Some("Permanent"))
+        .await;
+    app.send_event("email.received", &address, "inbox@stable.example", None)
+        .await;
+    app.check(&address, "signup").await;
+
+    for table in INTEL_TABLES {
+        let hits = app
+            .db
+            .count(&format!(
+                "SELECT count(*) FROM {table} row WHERE lower(row::text) LIKE '%{local}%'"
+            ))
+            .await;
+        assert_eq!(hits, 0, "{table} contains the local part");
+    }
+
+    let hashes = sqlx::query_scalar::<_, String>(
+        "SELECT DISTINCT recipient_hash FROM intel_facts WHERE recipient_domain = 'customer.example'",
+    )
+    .fetch_all(&app.db.pool)
+    .await
+    .unwrap();
+    assert_eq!(hashes.len(), 1, "display name and plain form hash alike");
+    assert_eq!(hashes[0].len(), 64);
+    assert_eq!(app.db.count("SELECT count(*) FROM intel_facts").await, 4);
+    // The inbound event is a fact but not an outbound address.
+    assert_eq!(
+        app.db
+            .count("SELECT count(*) FROM intel_facts WHERE signal IS NULL")
+            .await,
+        1
+    );
+    assert_eq!(
+        app.db.count("SELECT count(*) FROM intel_addresses").await,
+        1
+    );
+
+    app.cleanup().await;
+}
+
+/// Inserts a routed event the way the router stores it, without recording facts.
+async fn store_routed_event(
+    db: &TestDb,
+    svix_id: &str,
+    body: &[u8],
+    received_at: OffsetDateTime,
+) -> Uuid {
+    let event = parse_event_for_routing(body).unwrap();
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert("svix-id", svix_id.parse().unwrap());
+    headers.insert("svix-timestamp", "1800000000".parse().unwrap());
+    let destinations: Vec<DestinationConfig> = vec![destination(
+        "routed",
+        "http://127.0.0.1:9/unused",
+        "stable.example",
+    )];
+    let outcome = Db::new(db.pool.clone())
+        .enqueue_event(
+            &headers,
+            &bytes::Bytes::copy_from_slice(body),
+            &event,
+            &destinations,
+            Duration::hours(1),
+        )
+        .await
+        .unwrap();
+    let resend_router::db::EnqueueOutcome::Inserted(id) = outcome else {
+        panic!("duplicate");
+    };
+    sqlx::query("UPDATE webhook_events SET received_at = $2 WHERE id = $1")
+        .bind(id)
+        .bind(received_at)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    id
+}
+
+#[tokio::test]
+async fn backfill_records_existing_events_once() {
+    let app = spawn_app(AppOptions::default()).await;
+    let intel = app.intel.clone().unwrap();
+    let now = OffsetDateTime::now_utc();
+
+    for (index, local) in ["a", "b", "c"].iter().enumerate() {
+        store_routed_event(
+            &app.db,
+            &format!("msg_old_{index}"),
+            &event_body(
+                "email.bounced",
+                SENDER,
+                &format!("{local}@old-bounces.example"),
+                Some("Permanent"),
+            ),
+            now - Duration::days(2),
+        )
+        .await;
+    }
+    store_routed_event(&app.db, "msg_old_bad", b"{\"not\": \"resend\"}", now).await;
+
+    let (_tx, shutdown) = watch::channel(false);
+    let first = backfill::backfill_once(&intel, &shutdown).await.unwrap();
+    assert_eq!(
+        first,
+        BackfillResult::Completed {
+            events_scanned: 4,
+            facts_recorded: 4,
+            unparsable: 0
+        }
+    );
+    assert_eq!(
+        backfill::backfill_once(&intel, &shutdown).await.unwrap(),
+        BackfillResult::AlreadyDone
+    );
+
+    // Live delivery of an event the backfill already saw changes nothing.
+    let replay = event_body(
+        "email.bounced",
+        SENDER,
+        "a@old-bounces.example",
+        Some("Permanent"),
+    );
+    store_routed_event(&app.db, "msg_old_0_copy", &replay, now).await;
+    let body = app.check("new@old-bounces.example", "signup").await;
+    assert_eq!(body["verdict"], "refuse");
+    assert_eq!(common::reasons(&body), vec!["domain_blocked"]);
+    assert_eq!(
+        app.db
+            .count("SELECT count(*) FROM intel_facts WHERE origin = 'backfill'")
+            .await,
+        4
+    );
+
+    app.cleanup().await;
+}
+
+#[tokio::test]
+async fn retention_deletes_events_30_days_after_their_deliveries_finished() {
+    let db = TestDb::new().await;
+    let now = OffsetDateTime::now_utc();
+    let body = event_body("email.delivered", SENDER, "x@customer.example", None);
+
+    let old_done = store_routed_event(&db, "msg_old_done", &body, now - Duration::days(40)).await;
+    let old_failed =
+        store_routed_event(&db, "msg_old_failed", &body, now - Duration::days(40)).await;
+    let recently_done =
+        store_routed_event(&db, "msg_recent", &body, now - Duration::days(40)).await;
+    let still_retrying =
+        store_routed_event(&db, "msg_retrying", &body, now - Duration::days(40)).await;
+    let set_job = |event: Uuid, status: &'static str, completed_days_ago: Option<i64>| {
+        let pool = db.pool.clone();
+        async move {
+            sqlx::query(
+                "UPDATE delivery_jobs SET status = $2, completed_at = $3 WHERE event_id = $1",
+            )
+            .bind(event)
+            .bind(status)
+            .bind(completed_days_ago.map(|days| now - Duration::days(days)))
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+    };
+    set_job(old_done, "succeeded", Some(31)).await;
+    set_job(old_failed, "failed", Some(35)).await;
+    set_job(recently_done, "succeeded", Some(29)).await;
+    set_job(still_retrying, "retrying", None).await;
+    let job_id = sqlx::query_scalar::<_, Uuid>("SELECT id FROM delivery_jobs WHERE event_id = $1")
+        .bind(old_done)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO delivery_attempts (id, job_id, attempt_number, attempted_at, status_code, duration_ms, will_retry) VALUES ($1, $2, 1, now(), 200, 5, false)",
+    )
+    .bind(Uuid::new_v4())
+    .bind(job_id)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+
+    let deleted = retention::delete_finished_events(&db.pool, Duration::days(30), now)
+        .await
+        .unwrap();
+
+    assert_eq!(deleted, 2);
+    let remaining = sqlx::query_scalar::<_, Uuid>("SELECT id FROM webhook_events")
+        .fetch_all(&db.pool)
+        .await
+        .unwrap();
+    assert!(remaining.contains(&recently_done));
+    assert!(remaining.contains(&still_retrying));
+    assert_eq!(remaining.len(), 2);
+    assert_eq!(db.count("SELECT count(*) FROM delivery_jobs").await, 2);
+    assert_eq!(db.count("SELECT count(*) FROM delivery_attempts").await, 0);
+
+    db.cleanup().await;
+}
+
+async fn seed_sender_day(
+    db: &TestDb,
+    domain: &str,
+    sent: i64,
+    delivered: i64,
+    hard: i64,
+    complaints: i64,
+) {
+    sqlx::query(
+        "INSERT INTO intel_sender_daily (sender_domain, day, sent, delivered, hard_bounces, complaints) VALUES ($1, (now() AT TIME ZONE 'utc')::date - 2, $2, $3, $4, $5)",
+    )
+    .bind(domain)
+    .bind(sent)
+    .bind(delivered)
+    .bind(hard)
+    .bind(complaints)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn sending_health_reports_windows() {
+    let app = spawn_app(AppOptions::default()).await;
+    app.send_event("email.sent", SENDER, "a@customer.example", None)
+        .await;
+    app.send_event("email.delivered", SENDER, "a@customer.example", None)
+        .await;
+    app.send_event("email.sent", SENDER, "b@customer.example", None)
+        .await;
+    app.send_event(
+        "email.bounced",
+        SENDER,
+        "b@customer.example",
+        Some("Permanent"),
+    )
+    .await;
+    seed_sender_day(&app.db, "stable.example", 98, 97, 1, 0).await;
+
+    let response = app
+        .http
+        .get(format!("{}/v1/health/sending", app.base_url))
+        .bearer_auth(CLIENT_TOKEN)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status().as_u16(), 200);
+    let body: Value = serde_json::from_str(&response.text().await.unwrap()).unwrap();
+    let stable = &body["sender_domains"][0];
+
+    assert_eq!(stable["sender_domain"], "stable.example");
+    assert_eq!(stable["last_24h"]["sent"], 2);
+    assert_eq!(stable["last_24h"]["delivered"], 1);
+    assert_eq!(stable["last_24h"]["hard_bounces"], 1);
+    assert_eq!(stable["last_24h"]["hard_bounce_rate"], 0.5);
+    assert_eq!(stable["last_7d"]["sent"], 100);
+    assert_eq!(stable["last_7d"]["hard_bounces"], 2);
+    assert_eq!(stable["last_7d"]["hard_bounce_rate"], 0.02);
+    assert_eq!(stable["last_7d"]["complaint_rate"], 0.0);
+    assert_eq!(body["thresholds"]["min_sends"], 20);
+
+    app.cleanup().await;
+}
+
+#[tokio::test]
+async fn alert_is_raised_once_per_domain_and_day_and_posted_signed() {
+    let capture = spawn_capture().await;
+    let mut config = intel_config();
+    config.alert_webhook_url = Some(capture.url.clone());
+    let app = spawn_app(AppOptions {
+        intel_config: Some(config),
+        ..AppOptions::default()
+    })
+    .await;
+    let intel: Arc<Intel> = app.intel.clone().unwrap();
+    seed_sender_day(&app.db, "bouncy.example", 100, 96, 4, 0).await;
+    seed_sender_day(&app.db, "fine.example", 100, 98, 2, 0).await;
+    seed_sender_day(&app.db, "tiny.example", 10, 5, 5, 0).await;
+    seed_sender_day(&app.db, "complained.example", 1000, 1000, 0, 1).await;
+
+    let client = reqwest::Client::new();
+    let now = OffsetDateTime::now_utc();
+    let first = health::run_alert_check(&intel, &client, ROUTER_SECRET, now)
+        .await
+        .unwrap();
+    let second = health::run_alert_check(&intel, &client, ROUTER_SECRET, now)
+        .await
+        .unwrap();
+    assert_eq!((first, second), (2, 0));
+
+    let posted = capture.wait_for(2).await;
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert_eq!(capture.received.lock().unwrap().len(), 2, "no repeat POST");
+    let mut domains = Vec::new();
+    for request in &posted {
+        let header = |name: &str| {
+            request
+                .headers
+                .get(name)
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .to_string()
+        };
+        let mut signed = format!(
+            "{}.{}.{}.{}.{}.",
+            header("x-resend-router-timestamp"),
+            header("x-resend-router-delivery-id"),
+            header("x-resend-router-event-id"),
+            header("x-resend-router-destination"),
+            header("x-resend-router-attempt"),
+        )
+        .into_bytes();
+        signed.extend_from_slice(&request.body);
+        let mut mac = Hmac::<Sha256>::new_from_slice(ROUTER_SECRET.as_bytes()).unwrap();
+        mac.update(&signed);
+        let expected = format!(
+            "v1,{}",
+            general_purpose::STANDARD.encode(mac.finalize().into_bytes())
+        );
+        assert_eq!(header("x-resend-router-signature"), expected);
+        assert_eq!(
+            header("x-resend-router-destination"),
+            "sending-health-alert"
+        );
+
+        let body: Value = serde_json::from_slice(&request.body).unwrap();
+        assert_eq!(body["type"], "sending_health.threshold_exceeded");
+        domains.push(body["sender_domain"].as_str().unwrap().to_string());
+    }
+    domains.sort();
+    assert_eq!(domains, ["bouncy.example", "complained.example"]);
+    assert_eq!(
+        app.db
+            .count("SELECT count(*) FROM intel_health_alerts WHERE notified_at IS NOT NULL")
+            .await,
+        2
+    );
+
+    capture.stop();
+    app.cleanup().await;
+}

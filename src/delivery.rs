@@ -16,7 +16,7 @@ use uuid::Uuid;
 
 const IDLE_SLEEP: StdDuration = StdDuration::from_secs(1);
 const MAX_RETRY_DELAY_SECS: u64 = 60 * 60;
-const USER_AGENT: &str = concat!("resend-router/", env!("CARGO_PKG_VERSION"));
+pub const USER_AGENT: &str = concat!("resend-router/", env!("CARGO_PKG_VERSION"));
 
 pub async fn run_worker(
     db: Db,
@@ -480,6 +480,8 @@ mod tests {
             warn_after_attempts: 10,
             stale_delivery_lock_secs: 300,
             worker_drain_timeout_secs: 30,
+            intel: None,
+            event_retention_days: None,
         }
     }
 

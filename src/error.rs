@@ -14,6 +14,12 @@ pub enum AppError {
     #[error("webhook signature verification failed: {0}")]
     Signature(String),
 
+    #[error("missing or wrong bearer token")]
+    Unauthorized,
+
+    #[error("rate limit exceeded for intel client `{0}`")]
+    RateLimited(String),
+
     #[error("database error: {0}")]
     Database(#[from] sqlx::Error),
 
@@ -48,6 +54,8 @@ impl AppError {
             | AppError::HttpClient(_)
             | AppError::Io(_) => StatusCode::INTERNAL_SERVER_ERROR,
             AppError::BadRequest(_) | AppError::Signature(_) => StatusCode::BAD_REQUEST,
+            AppError::Unauthorized => StatusCode::UNAUTHORIZED,
+            AppError::RateLimited(_) => StatusCode::TOO_MANY_REQUESTS,
         }
     }
 
@@ -60,6 +68,8 @@ impl AppError {
             | AppError::Io(_) => "internal server error",
             AppError::BadRequest(_) => "bad request",
             AppError::Signature(_) => "invalid webhook signature",
+            AppError::Unauthorized => "unauthorized",
+            AppError::RateLimited(_) => "rate limit exceeded",
         }
     }
 }
@@ -74,6 +84,22 @@ impl IntoResponse for AppError {
             tracing::debug!(error = %self, "request rejected");
         }
 
-        (status, self.public_message()).into_response()
+        let mut response = (status, self.public_message()).into_response();
+        match self {
+            AppError::Unauthorized => {
+                response.headers_mut().insert(
+                    axum::http::header::WWW_AUTHENTICATE,
+                    axum::http::HeaderValue::from_static("Bearer"),
+                );
+            }
+            AppError::RateLimited(_) => {
+                response.headers_mut().insert(
+                    axum::http::header::RETRY_AFTER,
+                    axum::http::HeaderValue::from_static("60"),
+                );
+            }
+            _ => {}
+        }
+        response
     }
 }

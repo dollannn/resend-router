@@ -1,0 +1,518 @@
+//! `/v1/check` end to end: webhooks in, verdicts out. DNS is a stub.
+
+mod common;
+
+use common::{
+    AppOptions, CLIENT_TOKEN, StubAnswer, TestApp, healthy_records, intel_config, reasons,
+    spawn_app, throwaway_records,
+};
+use resend_router::intel::dns::MailRecords;
+use serde_json::Value;
+use std::time::{Duration, Instant};
+
+const SENDER: &str = "Stable <noreply@stable.example>";
+
+async fn app() -> TestApp {
+    spawn_app(AppOptions::default()).await
+}
+
+fn assert_verdict(body: &Value, verdict: &str, expected_reasons: &[&str]) {
+    assert_eq!(body["verdict"], verdict, "{body}");
+    assert_eq!(reasons(body), expected_reasons, "{body}");
+}
+
+#[tokio::test]
+async fn reason_address_invalid() {
+    let app = app().await;
+
+    let body = app.check("not an address@example.com", "signup").await;
+    assert_verdict(&body, "refuse", &["address_invalid"]);
+    assert_eq!(body["domain"]["name"], "example.com");
+    assert_eq!(body["address"]["known"], false);
+
+    assert_verdict(
+        &app.check("nobody", "user_sent").await,
+        "refuse",
+        &["address_invalid"],
+    );
+    // `system` refuses only bounced or complaining addresses.
+    assert_verdict(
+        &app.check("nobody", "system").await,
+        "allow",
+        &["address_invalid"],
+    );
+    assert_eq!(
+        app.dns.lookup_count(),
+        0,
+        "no lookup for an invalid address"
+    );
+
+    app.cleanup().await;
+}
+
+#[tokio::test]
+async fn reason_address_hard_bounced() {
+    let app = app().await;
+    let address = "new.person@customer.example";
+
+    let before = app.check(address, "signup").await;
+    assert_verdict(&before, "allow", &[]);
+    assert_eq!(before["address"]["known"], false);
+
+    app.send_event("email.bounced", SENDER, address, Some("Permanent"))
+        .await;
+
+    let after = app.check(address, "signup").await;
+    assert_verdict(&after, "refuse", &["address_hard_bounced"]);
+    assert_eq!(after["address"]["known"], true);
+    assert_eq!(after["address"]["hard_bounces"], 1);
+    assert!(
+        after["address"]["last_hard_bounce_at"]
+            .as_str()
+            .unwrap()
+            .ends_with('Z')
+    );
+    assert_eq!(after["domain"]["hard_bounces"], 1);
+    assert_verdict(
+        &app.check("New.Person@Customer.Example", "system").await,
+        "refuse",
+        &["address_hard_bounced"],
+    );
+    assert_verdict(
+        &app.check(address, "user_sent").await,
+        "refuse",
+        &["address_hard_bounced"],
+    );
+
+    app.cleanup().await;
+}
+
+#[tokio::test]
+async fn soft_bounce_is_counted_but_not_refused() {
+    let app = app().await;
+    let address = "full.mailbox@customer.example";
+
+    app.send_event("email.bounced", SENDER, address, Some("Transient"))
+        .await;
+
+    let body = app.check(address, "signup").await;
+    assert_verdict(&body, "allow", &[]);
+    assert_eq!(body["address"]["known"], true);
+    assert_eq!(body["address"]["hard_bounces"], 0);
+
+    app.cleanup().await;
+}
+
+#[tokio::test]
+async fn reason_address_complained() {
+    let app = app().await;
+    let address = "annoyed@customer.example";
+
+    app.send_event("email.delivered", SENDER, address, None)
+        .await;
+    app.send_event("email.complained", SENDER, address, None)
+        .await;
+
+    let body = app.check(address, "system").await;
+    assert_verdict(&body, "refuse", &["address_complained"]);
+    assert_eq!(body["address"]["complaints"], 1);
+    assert_eq!(body["address"]["delivered"], 1);
+
+    app.cleanup().await;
+}
+
+#[tokio::test]
+async fn reason_domain_disposable() {
+    let app = app().await;
+
+    for address in ["x@mailinator.com", "x@gotypes.com", "x@ruutukf.com"] {
+        let body = app.check(address, "signup").await;
+        assert_verdict(&body, "refuse", &["domain_disposable"]);
+        assert_eq!(body["domain"]["listed"], true);
+        assert_eq!(body["domain"]["state"], "blocked");
+    }
+    assert_verdict(
+        &app.check("x@mailinator.com", "system").await,
+        "allow",
+        &["domain_disposable"],
+    );
+
+    app.cleanup().await;
+}
+
+#[tokio::test]
+async fn reason_domain_suspect_then_blocked_by_learning() {
+    let app = app().await;
+    let domain = "learned.example";
+
+    assert_verdict(
+        &app.check(&format!("someone@{domain}"), "signup").await,
+        "allow",
+        &[],
+    );
+
+    // The same address twice is one address.
+    for _ in 0..2 {
+        app.send_event(
+            "email.bounced",
+            SENDER,
+            &format!("a@{domain}"),
+            Some("Permanent"),
+        )
+        .await;
+    }
+    assert_verdict(
+        &app.check(&format!("someone@{domain}"), "signup").await,
+        "allow",
+        &[],
+    );
+
+    app.send_event(
+        "email.bounced",
+        SENDER,
+        &format!("b@{domain}"),
+        Some("Permanent"),
+    )
+    .await;
+    let suspect = app.check(&format!("someone@{domain}"), "signup").await;
+    assert_verdict(&suspect, "risky", &["domain_suspect"]);
+    assert_eq!(suspect["domain"]["state"], "suspect");
+    assert_verdict(
+        &app.check(&format!("someone@{domain}"), "system").await,
+        "allow",
+        &["domain_suspect"],
+    );
+
+    app.send_event(
+        "email.bounced",
+        SENDER,
+        &format!("c@{domain}"),
+        Some("Permanent"),
+    )
+    .await;
+    let blocked = app.check(&format!("someone@{domain}"), "signup").await;
+    assert_verdict(&blocked, "refuse", &["domain_blocked"]);
+    assert_eq!(blocked["domain"]["state"], "blocked");
+    assert_eq!(blocked["domain"]["hard_bounces"], 4);
+
+    let stored = sqlx::query_as::<_, (String, String, i64, i64)>(
+        "SELECT state, state_source, addresses, hard_bounced_addresses FROM intel_domains WHERE domain = $1",
+    )
+    .bind(domain)
+    .fetch_one(&app.db.pool)
+    .await
+    .unwrap();
+    assert_eq!(stored, ("blocked".to_string(), "learned".to_string(), 3, 3));
+
+    // One delivery to any address of the domain undoes the learned state.
+    app.send_event("email.delivered", SENDER, &format!("d@{domain}"), None)
+        .await;
+    assert_verdict(
+        &app.check(&format!("someone@{domain}"), "signup").await,
+        "allow",
+        &[],
+    );
+
+    app.cleanup().await;
+}
+
+#[tokio::test]
+async fn providers_are_never_blocked_by_learning() {
+    let app = app().await;
+
+    for local in ["a", "b", "c", "d"] {
+        app.send_event(
+            "email.bounced",
+            SENDER,
+            &format!("{local}@gmail.com"),
+            Some("Permanent"),
+        )
+        .await;
+    }
+
+    assert_verdict(&app.check("e@gmail.com", "signup").await, "allow", &[]);
+    assert_verdict(
+        &app.check("a@gmail.com", "signup").await,
+        "refuse",
+        &["address_hard_bounced"],
+    );
+
+    app.cleanup().await;
+}
+
+#[tokio::test]
+async fn reason_domain_blocked_by_hand_and_allow_by_hand() {
+    let app = app().await;
+    app.manual("blocked-by-hand.example", "block").await;
+    app.manual("mailinator.com", "allow").await;
+
+    let blocked = app.check("x@blocked-by-hand.example", "user_sent").await;
+    assert_verdict(&blocked, "refuse", &["domain_blocked"]);
+    assert_eq!(blocked["domain"]["state"], "blocked");
+
+    let allowed = app.check("x@mailinator.com", "signup").await;
+    assert_verdict(&allowed, "allow", &[]);
+    assert_eq!(allowed["domain"]["state"], "ok");
+    assert_eq!(allowed["domain"]["listed"], true);
+
+    app.cleanup().await;
+}
+
+#[tokio::test]
+async fn reason_domain_no_mail() {
+    let app = app().await;
+    let null_mx = MailRecords {
+        mx_hosts: vec![".".to_string()],
+        null_mx: true,
+        mx_resolves: false,
+        ..healthy_records("null-mx.example")
+    };
+    let nothing = MailRecords {
+        domain_exists: false,
+        mx_hosts: vec![],
+        null_mx: false,
+        mx_resolves: false,
+        has_address: false,
+        spf: None,
+    };
+    let dangling = MailRecords {
+        mx_resolves: false,
+        ..healthy_records("dangling-mx.example")
+    };
+    let address_only = MailRecords {
+        mx_hosts: vec![],
+        mx_resolves: false,
+        ..healthy_records("address-only.example")
+    };
+    app.dns.set("null-mx.example", StubAnswer::Records(null_mx));
+    app.dns
+        .set("no-such-domain.example", StubAnswer::Records(nothing));
+    app.dns
+        .set("dangling-mx.example", StubAnswer::Records(dangling));
+    app.dns
+        .set("address-only.example", StubAnswer::Records(address_only));
+
+    for domain in [
+        "null-mx.example",
+        "no-such-domain.example",
+        "dangling-mx.example",
+    ] {
+        let address = format!("x@{domain}");
+        assert_verdict(
+            &app.check(&address, "signup").await,
+            "refuse",
+            &["domain_no_mail"],
+        );
+        assert_verdict(
+            &app.check(&address, "system").await,
+            "allow",
+            &["domain_no_mail"],
+        );
+    }
+    // No MX but an address record: mail goes to the address (implicit MX).
+    assert_verdict(
+        &app.check("x@address-only.example", "signup").await,
+        "allow",
+        &[],
+    );
+
+    app.cleanup().await;
+}
+
+#[tokio::test]
+async fn reason_domain_throwaway_pattern() {
+    let app = app().await;
+    app.dns.set(
+        "fresh-throwaway.example",
+        StubAnswer::Records(throwaway_records("fresh-throwaway.example")),
+    );
+
+    assert_verdict(
+        &app.check("x@fresh-throwaway.example", "signup").await,
+        "risky",
+        &["domain_throwaway_pattern"],
+    );
+    assert_verdict(
+        &app.check("x@fresh-throwaway.example", "system").await,
+        "allow",
+        &["domain_throwaway_pattern"],
+    );
+
+    app.cleanup().await;
+}
+
+#[tokio::test]
+async fn reason_domain_unknown_never_refuses() {
+    let app = app().await;
+    app.dns.set("failing.example", StubAnswer::Fail);
+    app.dns.set("hanging.example", StubAnswer::Hang);
+
+    assert_verdict(
+        &app.check("x@failing.example", "signup").await,
+        "allow",
+        &["domain_unknown"],
+    );
+
+    let started = Instant::now();
+    let body = app.check("x@hanging.example", "signup").await;
+    let elapsed = started.elapsed();
+    assert_verdict(&body, "allow", &["domain_unknown"]);
+    assert!(elapsed < Duration::from_secs(3), "took {elapsed:?}");
+    assert!(
+        elapsed >= Duration::from_secs(2),
+        "DNS limit is 2 s: {elapsed:?}"
+    );
+
+    // Failures are not cached: the next check looks again.
+    let lookups = app.dns.lookup_count();
+    app.check("x@failing.example", "signup").await;
+    assert_eq!(app.dns.lookup_count(), lookups + 1);
+
+    app.cleanup().await;
+}
+
+#[tokio::test]
+async fn mail_records_are_cached_for_a_day() {
+    let app = app().await;
+
+    app.check("a@cached.example", "signup").await;
+    app.check("b@cached.example", "signup").await;
+    assert_eq!(app.dns.lookup_count(), 1);
+
+    sqlx::query("UPDATE intel_domain_dns SET checked_at = now() - interval '25 hours'")
+        .execute(&app.db.pool)
+        .await
+        .unwrap();
+    app.check("c@cached.example", "signup").await;
+    assert_eq!(app.dns.lookup_count(), 2);
+
+    app.cleanup().await;
+}
+
+#[tokio::test]
+async fn duplicate_webhooks_count_once() {
+    let app = app().await;
+    let body = common::event_body(
+        "email.bounced",
+        SENDER,
+        "twice@customer.example",
+        Some("Permanent"),
+    );
+
+    for _ in 0..3 {
+        assert!(app.post_webhook("msg_same_id", &body).await.is_success());
+    }
+
+    assert_eq!(app.db.count("SELECT count(*) FROM intel_facts").await, 1);
+    let check = app.check("twice@customer.example", "signup").await;
+    assert_eq!(check["address"]["hard_bounces"], 1);
+
+    app.cleanup().await;
+}
+
+#[tokio::test]
+async fn bearer_token_is_required() {
+    let app = app().await;
+
+    let (missing, _) = app
+        .check_with_token(None, "x@customer.example", "signup")
+        .await;
+    let (wrong, _) = app
+        .check_with_token(Some("not-the-token"), "x@customer.example", "signup")
+        .await;
+    let (right, _) = app
+        .check_with_token(Some(CLIENT_TOKEN), "x@customer.example", "signup")
+        .await;
+    let health = app
+        .http
+        .get(format!("{}/v1/health/sending", app.base_url))
+        .bearer_auth("not-the-token")
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(missing.as_u16(), 401);
+    assert_eq!(wrong.as_u16(), 401);
+    assert_eq!(right.as_u16(), 200);
+    assert_eq!(health.status().as_u16(), 401);
+
+    app.cleanup().await;
+}
+
+#[tokio::test]
+async fn bad_requests_are_rejected() {
+    let app = app().await;
+
+    let (status, _) = app
+        .check_with_token(Some(CLIENT_TOKEN), "x@customer.example", "marketing")
+        .await;
+    assert_eq!(status.as_u16(), 400);
+
+    app.cleanup().await;
+}
+
+#[tokio::test]
+async fn clients_are_rate_limited() {
+    let mut config = intel_config();
+    config.check_rate_limit_per_minute = 2;
+    let app = spawn_app(AppOptions {
+        intel_config: Some(config),
+        ..AppOptions::default()
+    })
+    .await;
+
+    let mut statuses = Vec::new();
+    for _ in 0..3 {
+        let (status, _) = app
+            .check_with_token(Some(CLIENT_TOKEN), "x@customer.example", "signup")
+            .await;
+        statuses.push(status.as_u16());
+    }
+    assert_eq!(statuses, vec![200, 200, 429]);
+
+    app.cleanup().await;
+}
+
+#[tokio::test]
+async fn response_has_exactly_the_contract_fields() {
+    let app = app().await;
+    app.send_event(
+        "email.bounced",
+        SENDER,
+        "shape@customer.example",
+        Some("Permanent"),
+    )
+    .await;
+
+    let body = app.check("shape@customer.example", "signup").await;
+    let keys = |value: &Value| {
+        let mut keys = value
+            .as_object()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect::<Vec<_>>();
+        keys.sort();
+        keys
+    };
+
+    assert_eq!(keys(&body), ["address", "domain", "reasons", "verdict"]);
+    assert_eq!(
+        keys(&body["address"]),
+        [
+            "complaints",
+            "delivered",
+            "hard_bounces",
+            "known",
+            "last_hard_bounce_at"
+        ]
+    );
+    assert_eq!(
+        keys(&body["domain"]),
+        ["delivered", "hard_bounces", "listed", "name", "state"]
+    );
+    let at = body["address"]["last_hard_bounce_at"].as_str().unwrap();
+    assert_eq!(at.len(), "2026-11-29T14:31:00Z".len(), "{at}");
+
+    app.cleanup().await;
+}

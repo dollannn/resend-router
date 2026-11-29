@@ -1,0 +1,341 @@
+//! Per-address and per-domain counters and the states learned from them. Pure functions:
+//! the store loads a row, applies one signal here, and writes the row back in the same
+//! transaction that recorded the fact.
+
+use super::event::Signal;
+use time::OffsetDateTime;
+
+/// A recipient domain with hard bounces to this many distinct addresses, and no delivery
+/// ever, becomes `suspect`.
+pub const SUSPECT_AFTER_HARD_BOUNCED_ADDRESSES: i64 = 2;
+/// ... and with this many, `blocked`.
+pub const BLOCK_AFTER_HARD_BOUNCED_ADDRESSES: i64 = 3;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AddressState {
+    Ok,
+    Bounced,
+    Complained,
+}
+
+impl AddressState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AddressState::Ok => "ok",
+            AddressState::Bounced => "bounced",
+            AddressState::Complained => "complained",
+        }
+    }
+
+    pub fn parse(value: &str) -> Self {
+        match value {
+            "bounced" => AddressState::Bounced,
+            "complained" => AddressState::Complained,
+            _ => AddressState::Ok,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DomainState {
+    Ok,
+    Suspect,
+    Blocked,
+}
+
+impl DomainState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            DomainState::Ok => "ok",
+            DomainState::Suspect => "suspect",
+            DomainState::Blocked => "blocked",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StateSource {
+    Learned,
+    List,
+    Manual,
+}
+
+impl StateSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            StateSource::Learned => "learned",
+            StateSource::List => "list",
+            StateSource::Manual => "manual",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ManualAction {
+    Block,
+    Allow,
+}
+
+impl ManualAction {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "block" => Some(ManualAction::Block),
+            "allow" => Some(ManualAction::Allow),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AddressRecord {
+    pub delivered: i64,
+    pub hard_bounces: i64,
+    pub soft_bounces: i64,
+    pub complaints: i64,
+    pub first_seen_at: OffsetDateTime,
+    pub last_event_at: OffsetDateTime,
+    pub last_delivered_at: Option<OffsetDateTime>,
+    pub last_hard_bounce_at: Option<OffsetDateTime>,
+    pub last_complaint_at: Option<OffsetDateTime>,
+    pub state: AddressState,
+}
+
+impl AddressRecord {
+    pub fn new(at: OffsetDateTime) -> Self {
+        Self {
+            delivered: 0,
+            hard_bounces: 0,
+            soft_bounces: 0,
+            complaints: 0,
+            first_seen_at: at,
+            last_event_at: at,
+            last_delivered_at: None,
+            last_hard_bounce_at: None,
+            last_complaint_at: None,
+            state: AddressState::Ok,
+        }
+    }
+
+    /// Applies one signal. Returns true when this was the address's first hard bounce.
+    ///
+    /// States: a complaint is permanent. A hard bounce makes an `ok` address `bounced`. A
+    /// delivery that happened after the last hard bounce makes a `bounced` address `ok` again
+    /// (someone removed it from Resend's suppression list and it worked).
+    pub fn apply(&mut self, signal: Signal, at: OffsetDateTime) -> bool {
+        self.first_seen_at = self.first_seen_at.min(at);
+        self.last_event_at = self.last_event_at.max(at);
+
+        match signal {
+            Signal::Delivered => {
+                self.delivered += 1;
+                self.last_delivered_at = max_time(self.last_delivered_at, at);
+                if self.state == AddressState::Bounced
+                    && self.last_hard_bounce_at.is_some_and(|bounced| at > bounced)
+                {
+                    self.state = AddressState::Ok;
+                }
+                false
+            }
+            Signal::HardBounce => {
+                let first = self.hard_bounces == 0;
+                self.hard_bounces += 1;
+                self.last_hard_bounce_at = max_time(self.last_hard_bounce_at, at);
+                if self.state == AddressState::Ok {
+                    self.state = AddressState::Bounced;
+                }
+                first
+            }
+            Signal::SoftBounce => {
+                self.soft_bounces += 1;
+                false
+            }
+            Signal::Complaint => {
+                self.complaints += 1;
+                self.last_complaint_at = max_time(self.last_complaint_at, at);
+                self.state = AddressState::Complained;
+                false
+            }
+            Signal::Sent | Signal::Seen => false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DomainRecord {
+    pub addresses: i64,
+    pub hard_bounced_addresses: i64,
+    pub delivered: i64,
+    pub hard_bounces: i64,
+    pub soft_bounces: i64,
+    pub complaints: i64,
+    pub first_seen_at: OffsetDateTime,
+    pub last_event_at: OffsetDateTime,
+    pub last_hard_bounce_at: Option<OffsetDateTime>,
+}
+
+impl DomainRecord {
+    pub fn new(at: OffsetDateTime) -> Self {
+        Self {
+            addresses: 0,
+            hard_bounced_addresses: 0,
+            delivered: 0,
+            hard_bounces: 0,
+            soft_bounces: 0,
+            complaints: 0,
+            first_seen_at: at,
+            last_event_at: at,
+            last_hard_bounce_at: None,
+        }
+    }
+
+    pub fn apply(
+        &mut self,
+        signal: Signal,
+        at: OffsetDateTime,
+        new_address: bool,
+        first_hard_bounce_of_address: bool,
+    ) {
+        self.first_seen_at = self.first_seen_at.min(at);
+        self.last_event_at = self.last_event_at.max(at);
+        if new_address {
+            self.addresses += 1;
+        }
+        if first_hard_bounce_of_address {
+            self.hard_bounced_addresses += 1;
+        }
+
+        match signal {
+            Signal::Delivered => self.delivered += 1,
+            Signal::HardBounce => {
+                self.hard_bounces += 1;
+                self.last_hard_bounce_at = max_time(self.last_hard_bounce_at, at);
+            }
+            Signal::SoftBounce => self.soft_bounces += 1,
+            Signal::Complaint => self.complaints += 1,
+            Signal::Sent | Signal::Seen => {}
+        }
+    }
+
+    /// The learning rule. One delivery ever, or being a large provider, keeps a domain `ok`.
+    pub fn learned_state(&self, is_provider: bool) -> DomainState {
+        if is_provider || self.delivered > 0 {
+            DomainState::Ok
+        } else if self.hard_bounced_addresses >= BLOCK_AFTER_HARD_BOUNCED_ADDRESSES {
+            DomainState::Blocked
+        } else if self.hard_bounced_addresses >= SUSPECT_AFTER_HARD_BOUNCED_ADDRESSES {
+            DomainState::Suspect
+        } else {
+            DomainState::Ok
+        }
+    }
+}
+
+/// Manual entries override the throwaway list, which overrides learning.
+pub fn effective_domain_state(
+    manual: Option<ManualAction>,
+    listed: bool,
+    learned: DomainState,
+) -> (DomainState, StateSource) {
+    match manual {
+        Some(ManualAction::Block) => (DomainState::Blocked, StateSource::Manual),
+        Some(ManualAction::Allow) => (DomainState::Ok, StateSource::Manual),
+        None if listed => (DomainState::Blocked, StateSource::List),
+        None => (learned, StateSource::Learned),
+    }
+}
+
+fn max_time(current: Option<OffsetDateTime>, at: OffsetDateTime) -> Option<OffsetDateTime> {
+    Some(current.map_or(at, |current| current.max(at)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        AddressRecord, AddressState, DomainRecord, DomainState, ManualAction, StateSource,
+        effective_domain_state,
+    };
+    use crate::intel::event::Signal;
+    use time::{Duration, OffsetDateTime};
+
+    fn t(minutes: i64) -> OffsetDateTime {
+        OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap() + Duration::minutes(minutes)
+    }
+
+    #[test]
+    fn hard_bounce_marks_address_bounced_once() {
+        let mut address = AddressRecord::new(t(0));
+
+        assert!(address.apply(Signal::HardBounce, t(1)));
+        assert!(!address.apply(Signal::HardBounce, t(2)));
+        assert_eq!(address.state, AddressState::Bounced);
+        assert_eq!(address.hard_bounces, 2);
+        assert_eq!(address.last_hard_bounce_at, Some(t(2)));
+    }
+
+    #[test]
+    fn later_delivery_clears_bounce_but_not_complaint() {
+        let mut address = AddressRecord::new(t(0));
+        address.apply(Signal::HardBounce, t(5));
+        address.apply(Signal::Delivered, t(4));
+        assert_eq!(address.state, AddressState::Bounced, "older delivery");
+        address.apply(Signal::Delivered, t(6));
+        assert_eq!(address.state, AddressState::Ok);
+
+        address.apply(Signal::Complaint, t(7));
+        address.apply(Signal::Delivered, t(8));
+        address.apply(Signal::HardBounce, t(9));
+        assert_eq!(address.state, AddressState::Complained);
+    }
+
+    #[test]
+    fn soft_bounces_only_count() {
+        let mut address = AddressRecord::new(t(0));
+        address.apply(Signal::SoftBounce, t(1));
+        assert_eq!(address.state, AddressState::Ok);
+        assert_eq!(address.soft_bounces, 1);
+    }
+
+    #[test]
+    fn learning_thresholds() {
+        let mut domain = DomainRecord::new(t(0));
+        domain.apply(Signal::HardBounce, t(1), true, true);
+        assert_eq!(domain.learned_state(false), DomainState::Ok);
+
+        // The same address bouncing again is not a second address.
+        domain.apply(Signal::HardBounce, t(2), false, false);
+        assert_eq!(domain.learned_state(false), DomainState::Ok);
+
+        domain.apply(Signal::HardBounce, t(3), true, true);
+        assert_eq!(domain.learned_state(false), DomainState::Suspect);
+
+        domain.apply(Signal::HardBounce, t(4), true, true);
+        assert_eq!(domain.learned_state(false), DomainState::Blocked);
+        assert_eq!(domain.learned_state(true), DomainState::Ok, "provider");
+
+        domain.apply(Signal::Delivered, t(5), true, false);
+        assert_eq!(domain.learned_state(false), DomainState::Ok, "one delivery");
+        assert_eq!(domain.addresses, 4);
+        assert_eq!(domain.hard_bounced_addresses, 3);
+    }
+
+    #[test]
+    fn manual_overrides_list_overrides_learning() {
+        assert_eq!(
+            effective_domain_state(Some(ManualAction::Allow), true, DomainState::Blocked),
+            (DomainState::Ok, StateSource::Manual)
+        );
+        assert_eq!(
+            effective_domain_state(Some(ManualAction::Block), false, DomainState::Ok),
+            (DomainState::Blocked, StateSource::Manual)
+        );
+        assert_eq!(
+            effective_domain_state(None, true, DomainState::Ok),
+            (DomainState::Blocked, StateSource::List)
+        );
+        assert_eq!(
+            effective_domain_state(None, false, DomainState::Suspect),
+            (DomainState::Suspect, StateSource::Learned)
+        );
+    }
+}

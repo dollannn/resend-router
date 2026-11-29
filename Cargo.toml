@@ -10,6 +10,7 @@ axum = "0.8"
 base64 = "0.22"
 bytes = "1"
 fastrand = "2"
+hickory-resolver = { version = "=0.26.3", default-features = false, features = ["tokio", "system-config"] }
 hmac = "0.12"
 reqwest = { version = "0.12", default-features = false, features = ["http2", "rustls-tls"] }
 serde = { version = "1", features = ["derive"] }
