@@ -1,0 +1,70 @@
+# Large mailbox providers. A domain on this list is never made `suspect` or `blocked`
+# by learning: bounces there say something about one mailbox, not about the domain.
+# Manual entries (intel_manual_domains) still apply. DNS rules still apply.
+# One lowercase domain per line. Compiled 2026-11-29; every entry except the two marked
+# below published MX records that day.
+
+# Google
+gmail.com
+googlemail.com
+
+# Microsoft
+outlook.com
+outlook.se
+hotmail.com
+hotmail.se
+hotmail.co.uk
+live.com
+live.se
+msn.com
+
+# Apple
+icloud.com
+me.com
+mac.com
+
+# Yahoo / AOL
+yahoo.com
+yahoo.se
+yahoo.co.uk
+ymail.com
+rocketmail.com
+aol.com
+
+# Proton
+proton.me
+protonmail.com
+protonmail.ch
+pm.me
+
+# GMX / Web.de / mail.com (United Internet)
+gmx.com
+gmx.net
+gmx.de
+gmx.at
+web.de
+mail.com
+
+# Other international
+zoho.com
+fastmail.com
+tutanota.com
+tuta.io
+yandex.com
+
+# Swedish ISPs and portals
+telia.com
+tele2.se
+swipnet.se
+comhem.se
+bahnhof.se
+spray.se
+passagen.se
+home.se
+ownit.nu
+bredband2.com
+telenor.se
+# Legacy Swedish domains with no MX and no address record on 2026-11-29. Listed so that
+# learning never blocks them; the DNS rules refuse them anyway while they cannot receive mail.
+glocalnet.net
+bredband.net

@@ -1,0 +1,8 @@
+# Throwaway mail domains added by this project, on top of src/intel/data/disposable_domains.txt.
+# One lowercase domain per line. Say why and when each was added.
+
+# 2026-11: signup verification mails bounced (production log). Already in the upstream
+# snapshot at the commit above; kept here so it stays listed if upstream drops it.
+ruutukf.com
+# 2026-11: signup verification mail bounced twice (production log). Not upstream.
+gotypes.com
