@@ -163,13 +163,22 @@ async fn forwarded_bytes_and_signature_input_are_unchanged() {
 
 #[tokio::test]
 async fn intelligence_failure_does_not_block_routing() {
-    // An intelligence pool that cannot connect: every fact write fails.
-    let broken_pool = PgPoolOptions::new()
-        .acquire_timeout(Duration::from_millis(300))
-        .connect_lazy("postgres://nobody:nothing@127.0.0.1:1/none")
+    // An intelligence database that accepts connections and never answers: every fact write
+    // and every check query hangs until its own time limit.
+    let hanging = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = hanging.local_addr().unwrap().port();
+    let _hold = tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((socket, _)) = hanging.accept().await {
+            held.push(socket);
+        }
+    });
+    let hanging_pool = PgPoolOptions::new()
+        .acquire_timeout(Duration::from_secs(60))
+        .connect_lazy(&format!("postgres://nobody:nothing@127.0.0.1:{port}/none"))
         .unwrap();
     let app = spawn_app(AppOptions {
-        intel_pool: Some(broken_pool),
+        intel_pool: Some(hanging_pool),
         ..AppOptions::default()
     })
     .await;
@@ -187,20 +196,29 @@ async fn intelligence_failure_does_not_block_routing() {
         Some("Permanent"),
     );
 
-    assert_eq!(
-        app.post_webhook("msg_matched", &matched).await.as_u16(),
-        202
-    );
-    assert_eq!(
-        app.post_webhook("msg_unmatched", &unmatched).await.as_u16(),
-        204
-    );
-    assert_eq!(app.db.count("SELECT count(*) FROM webhook_events").await, 1);
+    // The handler answers at once: recording happens in the background.
+    for (svix_id, body, status) in [
+        ("msg_matched", &matched, 202),
+        ("msg_unmatched", &unmatched, 204),
+        ("msg_matched_again", &matched, 202),
+    ] {
+        let started = std::time::Instant::now();
+        assert_eq!(
+            app.post_webhook_unsettled(svix_id, body).await.as_u16(),
+            status
+        );
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "{svix_id} took {elapsed:?}"
+        );
+    }
+    assert_eq!(app.db.count("SELECT count(*) FROM webhook_events").await, 2);
     assert_eq!(
         app.db
             .count("SELECT count(*) FROM delivery_jobs WHERE status = 'queued'")
             .await,
-        1
+        2
     );
 
     // The check endpoint fails open as well...

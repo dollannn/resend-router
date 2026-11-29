@@ -2,7 +2,7 @@ use crate::{
     config::Config,
     db::{Db, EnqueueOutcome},
     error::AppError,
-    intel::{self, Intel},
+    intel::{self, Intel, recorder::Recorder},
     resend::{parse_event_for_routing, verify_webhook_signature},
     router::RouteMatcher,
 };
@@ -23,6 +23,8 @@ pub struct AppState {
     pub routes: Arc<RouteMatcher>,
     /// Email intelligence; `None` unless configured.
     pub intel: Option<Arc<Intel>>,
+    /// Queue to the recording task; set together with `intel`.
+    pub recorder: Option<Recorder>,
 }
 
 impl AppState {
@@ -33,11 +35,14 @@ impl AppState {
             db,
             routes,
             intel: None,
+            recorder: None,
         }
     }
 
-    pub fn with_intel(mut self, intel: Option<Arc<Intel>>) -> Self {
+    pub fn with_intel(mut self, intel: Option<(Arc<Intel>, Recorder)>) -> Self {
+        let (intel, recorder) = intel.unzip();
         self.intel = intel;
+        self.recorder = recorder;
         self
     }
 }
@@ -81,11 +86,11 @@ async fn resend_webhook(
         &body,
     )?;
 
-    // Route first, exactly as without intelligence; facts are recorded only afterwards and
-    // their failure is logged, never returned.
+    // Route first, exactly as without intelligence. Then hand the event to the recording
+    // queue without waiting: recording never delays or fails the answer.
     let status = route_webhook(&state, &headers, &body).await?;
-    if let Some(intel) = &state.intel {
-        intel.record_webhook(&headers, &body).await;
+    if let Some(recorder) = &state.recorder {
+        recorder.submit(&headers, &body);
     }
 
     Ok(status)

@@ -17,6 +17,7 @@ use resend_router::{
     intel::{
         Intel,
         dns::{DnsLookupError, LookupFuture, MailDns, MailRecords},
+        recorder::Recorder,
     },
     web,
 };
@@ -269,9 +270,11 @@ pub struct TestApp {
     pub db: TestDb,
     pub config: Arc<Config>,
     pub intel: Option<Arc<Intel>>,
+    pub recorder: Option<Recorder>,
     pub dns: Arc<StubDns>,
     pub http: reqwest::Client,
     server: JoinHandle<()>,
+    _shutdown: tokio::sync::watch::Sender<bool>,
 }
 
 pub struct AppOptions {
@@ -324,8 +327,14 @@ pub async fn spawn_app(options: AppOptions) -> TestApp {
         None => None,
     };
 
+    let (shutdown, shutdown_rx) = tokio::sync::watch::channel(false);
+    let with_recorder = intel.clone().map(|intel| {
+        let (recorder, _task) = Recorder::spawn(Arc::clone(&intel), shutdown_rx);
+        (intel, recorder)
+    });
+    let recorder = with_recorder.as_ref().map(|(_, recorder)| recorder.clone());
     let state =
-        web::AppState::new(Arc::clone(&config), Db::new(db.pool.clone())).with_intel(intel.clone());
+        web::AppState::new(Arc::clone(&config), Db::new(db.pool.clone())).with_intel(with_recorder);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base_url = format!("http://{}", listener.local_addr().unwrap());
     let server = tokio::spawn(async move {
@@ -337,9 +346,11 @@ pub async fn spawn_app(options: AppOptions) -> TestApp {
         db,
         config,
         intel,
+        recorder,
         dns,
         http: reqwest::Client::new(),
         server,
+        _shutdown: shutdown,
     }
 }
 
@@ -347,12 +358,21 @@ impl TestApp {
     pub async fn cleanup(self) {
         self.server.abort();
         if let Some(intel) = &self.intel {
-            intel.pool.close().await;
+            // A pool a test made to hang may never close.
+            let _ = tokio::time::timeout(Duration::from_secs(1), intel.pool.close()).await;
         }
         self.db.cleanup().await;
     }
 
+    /// Posts a signed webhook and waits until its fact is recorded.
     pub async fn post_webhook(&self, svix_id: &str, body: &[u8]) -> StatusCode {
+        let status = self.post_webhook_unsettled(svix_id, body).await;
+        self.settle().await;
+        status
+    }
+
+    /// Posts a signed webhook without waiting for recording.
+    pub async fn post_webhook_unsettled(&self, svix_id: &str, body: &[u8]) -> StatusCode {
         let timestamp = OffsetDateTime::now_utc().unix_timestamp().to_string();
         let signature = svix_signature(svix_id, &timestamp, body);
         let response = self
@@ -380,9 +400,15 @@ impl TestApp {
         assert!(status.is_success(), "webhook answered {status}");
     }
 
-    /// Waits until every accepted webhook has been recorded. (Recording is synchronous for now;
-    /// this keeps tests independent of how it is done.)
-    pub async fn settle(&self) {}
+    /// Waits until every accepted webhook has been recorded by the background task.
+    pub async fn settle(&self) {
+        if let Some(recorder) = &self.recorder {
+            assert!(
+                recorder.wait_idle(Duration::from_secs(10)).await,
+                "recording did not finish"
+            );
+        }
+    }
 
     pub async fn check_with_token(
         &self,

@@ -14,13 +14,13 @@ pub mod http;
 pub mod learning;
 pub mod lists;
 pub mod prune;
+pub mod recorder;
 pub mod schema;
 pub mod store;
 pub mod verdict;
 
 use crate::config::IntelConfig;
 use address::AddressHasher;
-use axum::http::HeaderMap;
 use clients::ClientRegistry;
 use dns::MailDns;
 use sqlx::PgPool;
@@ -53,12 +53,9 @@ impl Intel {
         }
     }
 
-    /// Records the facts of a verified webhook. Never fails: problems are logged.
-    pub async fn record_webhook(&self, headers: &HeaderMap, body: &[u8]) {
-        let Some(svix_id) = headers.get("svix-id").and_then(|value| value.to_str().ok()) else {
-            tracing::warn!("cannot record email intelligence facts without svix-id");
-            return;
-        };
+    /// Records the fact of a verified webhook. Never fails: problems are logged. Called by the
+    /// [`recorder::Recorder`] task, never by the webhook handler.
+    pub async fn record(&self, svix_id: &str, body: &[u8], received_at: OffsetDateTime) {
         let event = match event::parse_event(body) {
             Ok(event) => event,
             Err(error) => {
@@ -73,7 +70,7 @@ impl Intel {
                 &self.pool,
                 &self.hasher,
                 svix_id,
-                OffsetDateTime::now_utc(),
+                received_at,
                 store::Origin::Webhook,
                 &event,
             ),

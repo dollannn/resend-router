@@ -7,6 +7,7 @@ use resend_router::{
         Intel,
         dns::{HickoryMailDns, MailDns, NoDns},
         lists::lists,
+        recorder::Recorder,
         schema,
     },
     maintenance, web,
@@ -47,7 +48,7 @@ async fn main() -> AppResult<()> {
         .build()?;
     let intel = build_intel(&config).await?;
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
-    let mut worker_handles = Vec::with_capacity(config.delivery_worker_count + 1);
+    let mut worker_handles = Vec::with_capacity(config.delivery_worker_count + 2);
 
     for worker_index in 0..config.delivery_worker_count {
         worker_handles.push(tokio::spawn(delivery::run_worker(
@@ -69,12 +70,20 @@ async fn main() -> AppResult<()> {
         )));
     }
 
+    // The recording task stops once the server (which holds the only queue sender) is gone,
+    // or recorder::DRAIN_TIME after shutdown starts.
+    let intel_with_recorder = intel.map(|intel| {
+        let (recorder, handle) = Recorder::spawn(Arc::clone(&intel), shutdown_rx.clone());
+        worker_handles.push(handle);
+        (intel, recorder)
+    });
+
     let listener = TcpListener::bind(config.server_bind).await?;
     tracing::info!(bind = %config.server_bind, "resend-router listening");
 
     axum::serve(
         listener,
-        web::app(web::AppState::new(Arc::clone(&config), db).with_intel(intel)),
+        web::app(web::AppState::new(Arc::clone(&config), db).with_intel(intel_with_recorder)),
     )
     .with_graceful_shutdown(shutdown_signal(shutdown_tx.clone()))
     .await?;
