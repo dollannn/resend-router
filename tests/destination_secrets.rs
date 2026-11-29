@@ -68,8 +68,9 @@ type Case = (
 );
 
 #[test]
-fn a_missing_short_or_misnamed_secret_stops_startup_without_saying_the_value() {
+fn a_missing_short_or_padded_secret_stops_startup_without_saying_the_value() {
     let short = "made-up-short";
+    let padded = " made-up-own-destination-secret-abcdefghij";
     let cases: [Case; 4] = [
         (TWO, vec![], "COMPACT_SIGNING_SECRET is not set"),
         (
@@ -83,10 +84,9 @@ fn a_missing_short_or_misnamed_secret_stops_startup_without_saying_the_value() {
             "COMPACT_SIGNING_SECRET should be at least 32 characters",
         ),
         (
-            r#"[{"name": "compact", "url": "https://compact.example/hook",
-                 "from_domains": ["compact.example"], "signing_secret_env": "COMPACT SECRET"}]"#,
-            vec![("COMPACT SECRET", OWN)],
-            "must be the name of an environment variable",
+            TWO,
+            vec![("COMPACT_SIGNING_SECRET", padded)],
+            "COMPACT_SIGNING_SECRET has whitespace around it",
         ),
     ];
 
@@ -96,7 +96,7 @@ fn a_missing_short_or_misnamed_secret_stops_startup_without_saying_the_value() {
         assert!(error.contains(expected), "{error}");
         for (_, value) in &extra {
             if !value.trim().is_empty() {
-                assert!(!error.contains(value), "the value leaked: {error}");
+                assert!(!error.contains(value.trim()), "the value leaked: {error}");
             }
         }
         assert!(
@@ -104,25 +104,91 @@ fn a_missing_short_or_misnamed_secret_stops_startup_without_saying_the_value() {
             "the length leaked: {error}"
         );
     }
+}
 
-    // Blank names and the router's own secrets are refused.
+/// Round 6, S4: the name must be `<UPPERCASE>_SIGNING_SECRET`. Each case sets the named
+/// variable to a valid secret, so it is the rule that refuses it, not the value; and a name
+/// that fails the rule (it could be a pasted secret) is never repeated.
+#[test]
+fn a_name_that_breaks_the_rule_is_refused_and_never_repeated() {
     for variable in [
         "",
-        "1STARTS_WITH_A_DIGIT",
+        "COMPACT_SECRET",
+        "compact_signing_secret",
+        "_SIGNING_SECRET",
+        "1COMPACT_SIGNING_SECRET",
+        "COMPACT SIGNING_SECRET",
+        "PATH",
+        "RAILWAY_TOKEN",
+        "PGPASSWORD",
         "DATABASE_URL",
         "RESEND_WEBHOOK_SECRET",
         "INTEL_HASH_KEY",
+        "made-up-secret-pasted-into-the-name-field-0123456789",
     ] {
         let destinations = format!(
             r#"[{{"name": "compact", "url": "https://compact.example/hook",
                  "from_domains": ["compact.example"], "signing_secret_env": "{variable}"}}]"#
         );
-        let error = load(&destinations, &[("INTEL_HASH_KEY", OWN)]).unwrap_err();
+        let error = load(&destinations, &[(variable, OWN)]).unwrap_err();
         assert!(
             error.contains("destination `compact`"),
             "{variable}: {error}"
         );
+        assert!(
+            error.contains("must be an uppercase variable name ending in _SIGNING_SECRET"),
+            "{variable}: {error}"
+        );
+        // Everything but the fixed rule text.
+        let rest = error.replace(
+            "must be an uppercase variable name ending in _SIGNING_SECRET, such as COMPACT_SIGNING_SECRET",
+            "",
+        );
+        if !variable.is_empty() {
+            assert!(!rest.contains(variable), "the name was repeated: {error}");
+        }
+        assert!(!error.contains(OWN));
     }
+
+    // The shared secret's own name is pointless here, and said so.
+    let error = load(
+        r#"[{"name": "compact", "url": "https://compact.example/hook",
+             "from_domains": ["compact.example"], "signing_secret_env": "ROUTER_SIGNING_SECRET"}]"#,
+        &[],
+    )
+    .unwrap_err();
+    assert!(error.contains("leave signing_secret_env out"), "{error}");
+}
+
+/// Round 6, S4: an unknown key in a destination (a misspelt `signing_secret_env`) is reported
+/// at start, without stopping it.
+#[test]
+fn an_unknown_destination_key_is_reported_and_does_not_stop_the_start() {
+    let vars = vars(
+        r#"[
+            {"name": "compact", "url": "https://compact.example/hook", "from_domains": ["compact.example"],
+             "signing_secret_var": "COMPACT_SIGNING_SECRET"},
+            {"name": "other", "url": "https://other.example/hook", "from_domains": ["other.example"],
+             "Made-Up-Secret-0123456789": true}
+        ]"#,
+        &[("COMPACT_SIGNING_SECRET", OWN)],
+    );
+    let (config, problems) = Config::from_lookup(&|key| vars.get(key).cloned()).unwrap();
+    // It starts, and the destination is on the shared secret: the problem says so.
+    assert_eq!(config.signing_secret_for("compact"), SHARED);
+    assert_eq!(problems.len(), 2, "{problems:?}");
+    assert_eq!(problems[0].variable, "DESTINATIONS_JSON");
+    assert!(
+        problems[0]
+            .problem
+            .contains("destination `compact` has an unknown key `signing_secret_var`"),
+        "{problems:?}"
+    );
+    assert!(problems[0].problem.contains("shared secret"));
+    // A key that does not look like a field name is not repeated.
+    assert!(problems[1].problem.contains("destination `other`"));
+    assert!(problems[1].problem.contains("not shown"));
+    assert!(!problems[1].problem.contains("Made-Up-Secret"));
 }
 
 #[test]

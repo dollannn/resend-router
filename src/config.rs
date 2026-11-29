@@ -46,8 +46,9 @@ pub struct IntelConfig {
     pub database_max_connections: u32,
 }
 
-/// A wrong optional setting: logged once at `error` naming the variable (never its value); the
-/// feature it controls starts off or with its default.
+/// A wrong optional setting, or an unknown key in a destination: logged once at `error` naming
+/// the variable (never its value); the feature it controls starts off or with its default, and
+/// an unknown key is ignored.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConfigProblem {
     pub variable: &'static str,
@@ -170,11 +171,21 @@ impl std::fmt::Debug for DestinationSecrets {
     }
 }
 
-/// Variables a destination may not use as its signing secret: they hold the router's own
-/// secrets, which a receiver would then need to verify deliveries.
-const RESERVED_SECRET_VARIABLES: [&str; 3] =
-    ["DATABASE_URL", "RESEND_WEBHOOK_SECRET", "INTEL_HASH_KEY"];
 const MIN_SIGNING_SECRET_LEN: usize = 32;
+/// A destination's secret variable is named `<UPPERCASE>_SIGNING_SECRET`. That keeps out the
+/// router's own secrets, `PATH`, `RAILWAY_*`, `PG*` and a secret pasted into the field.
+const SIGNING_SECRET_SUFFIX: &str = "_SIGNING_SECRET";
+const MAX_SIGNING_SECRET_NAME_LEN: usize = 128;
+/// The keys a destination may have; any other is logged at start (and ignored).
+const DESTINATION_KEYS: [&str; 7] = [
+    "name",
+    "url",
+    "from_domains",
+    "to_domains",
+    "event_types",
+    "catch_all",
+    "signing_secret_env",
+];
 
 /// Reads variables by name; `Config::from_env` uses the process environment, tests a map.
 pub type Lookup<'a> = &'a dyn Fn(&str) -> Option<String>;
@@ -194,7 +205,8 @@ impl Config {
         let resend_signature_tolerance_secs =
             parse_env(vars, "RESEND_SIGNATURE_TOLERANCE_SECS", 300_i64)?;
         let router_signing_secret = required_env(vars, "ROUTER_SIGNING_SECRET")?;
-        let destinations = parse_destinations(vars)?;
+        let mut problems = Vec::new();
+        let destinations = parse_destinations(vars, &mut problems)?;
         let destination_secrets = destination_secrets(vars, &destinations)?;
         let delivery_worker_count = parse_env(vars, "DELIVERY_WORKERS", 2_usize)?;
         let delivery_claim_limit = parse_env(vars, "DELIVERY_CLAIM_LIMIT", 5_i64)?;
@@ -204,7 +216,6 @@ impl Config {
         let stale_delivery_lock_secs = parse_env(vars, "STALE_DELIVERY_LOCK_SECS", 5 * 60_i64)?;
         let worker_drain_timeout_secs = parse_env(vars, "WORKER_DRAIN_TIMEOUT_SECS", 30_u64)?;
 
-        let mut problems = Vec::new();
         let intel = parse_intel_config(vars, &mut problems);
         let event_retention_days = parse_event_retention(vars, &mut problems);
 
@@ -661,18 +672,24 @@ fn parse_bind_addr(vars: Lookup<'_>) -> AppResult<SocketAddr> {
         .map_err(|error| AppError::config(format!("invalid PORT: {error}")))
 }
 
-fn is_variable_name(name: &str) -> bool {
-    name.chars()
-        .next()
-        .is_some_and(|first| first.is_ascii_alphabetic() || first == '_')
+fn is_signing_secret_name(name: &str) -> bool {
+    name.len() <= MAX_SIGNING_SECRET_NAME_LEN
+        && name.len() > SIGNING_SECRET_SUFFIX.len()
+        && name.ends_with(SIGNING_SECRET_SUFFIX)
         && name
             .chars()
-            .all(|character| character.is_ascii_alphanumeric() || character == '_')
+            .next()
+            .is_some_and(|first| first.is_ascii_uppercase())
+        && name.chars().all(|character| {
+            character.is_ascii_uppercase() || character.is_ascii_digit() || character == '_'
+        })
 }
 
 /// Reads the secret of every destination that names one. A wrong name, or a variable that is
-/// missing or shorter than 32 characters, stops startup like a wrong `ROUTER_SIGNING_SECRET`.
-/// Messages name the destination and the variable, never the value or its length.
+/// missing, blank, shorter than 32 characters or padded with whitespace, stops startup like a
+/// wrong `ROUTER_SIGNING_SECRET`. Messages name the destination, and the variable only when
+/// its name follows the rule (a name that does not could be a pasted secret); never the value
+/// or its length.
 fn destination_secrets(
     vars: Lookup<'_>,
     destinations: &[DestinationConfig],
@@ -682,15 +699,15 @@ fn destination_secrets(
         let Some(variable) = &destination.signing_secret_env else {
             continue;
         };
-        if !is_variable_name(variable) {
+        if !is_signing_secret_name(variable) {
             return Err(AppError::config(format!(
-                "destination `{}`: signing_secret_env must be the name of an environment variable (ASCII letters, digits and underscores)",
+                "destination `{}`: signing_secret_env must be an uppercase variable name ending in {SIGNING_SECRET_SUFFIX}, such as COMPACT{SIGNING_SECRET_SUFFIX} (the value given is not shown)",
                 destination.name
             )));
         }
-        if RESERVED_SECRET_VARIABLES.contains(&variable.as_str()) {
+        if variable == "ROUTER_SIGNING_SECRET" {
             return Err(AppError::config(format!(
-                "destination `{}`: signing_secret_env may not name {variable}, which holds one of the router's own secrets",
+                "destination `{}`: signing_secret_env names ROUTER_SIGNING_SECRET, the shared secret; leave signing_secret_env out for that",
                 destination.name
             )));
         }
@@ -700,6 +717,12 @@ fn destination_secrets(
                 destination.name
             )));
         };
+        if secret.trim() != secret {
+            return Err(AppError::config(format!(
+                "destination `{}`: its signing secret {variable} has whitespace around it; remove it (the receiver's copy would differ)",
+                destination.name
+            )));
+        }
         if secret.len() < MIN_SIGNING_SECRET_LEN {
             return Err(AppError::config(format!(
                 "destination `{}`: its signing secret {variable} should be at least {MIN_SIGNING_SECRET_LEN} characters",
@@ -711,13 +734,66 @@ fn destination_secrets(
     Ok(secrets)
 }
 
-fn parse_destinations(vars: Lookup<'_>) -> AppResult<Vec<DestinationConfig>> {
-    let raw = optional_env(vars, "DESTINATIONS_JSON")
-        .or_else(|| optional_env(vars, "ROUTES_JSON"))
-        .ok_or_else(|| AppError::config("missing DESTINATIONS_JSON"))?;
+/// One problem for every key a destination has that the router does not know. Not fatal: a
+/// rollback from a later build with more fields must still start. A key is shown only if it
+/// looks like a field name.
+fn unknown_destination_keys(variable: &'static str, raw: &str, problems: &mut Vec<ConfigProblem>) {
+    let Ok(entries) = serde_json::from_str::<Vec<serde_json::Value>>(raw) else {
+        return;
+    };
+    for (index, entry) in entries.iter().enumerate() {
+        let Some(fields) = entry.as_object() else {
+            continue;
+        };
+        let destination = fields
+            .get("name")
+            .and_then(serde_json::Value::as_str)
+            .filter(|name| is_valid_name(name))
+            .map_or_else(
+                || format!("entry {index}"),
+                |name| format!("destination `{name}`"),
+            );
+        for key in fields.keys() {
+            if DESTINATION_KEYS.contains(&key.as_str()) {
+                continue;
+            }
+            let looks_like_a_field = key.len() <= 64
+                && !key.is_empty()
+                && key
+                    .chars()
+                    .all(|character| character.is_ascii_lowercase() || character == '_');
+            let shown = if looks_like_a_field {
+                format!("`{key}`")
+            } else {
+                "(not shown: it does not look like a field name)".to_string()
+            };
+            problems.push(ConfigProblem {
+                variable,
+                problem: format!(
+                    "{destination} has an unknown key {shown}; it is ignored (a misspelt signing_secret_env leaves the destination on the shared secret)"
+                ),
+            });
+        }
+    }
+}
 
-    serde_json::from_str::<Vec<DestinationConfig>>(&raw)
-        .map_err(|error| AppError::config(format!("invalid DESTINATIONS_JSON: {error}")))
+fn parse_destinations(
+    vars: Lookup<'_>,
+    problems: &mut Vec<ConfigProblem>,
+) -> AppResult<Vec<DestinationConfig>> {
+    let (variable, raw) = match optional_env(vars, "DESTINATIONS_JSON") {
+        Some(raw) => ("DESTINATIONS_JSON", raw),
+        None => (
+            "ROUTES_JSON",
+            optional_env(vars, "ROUTES_JSON")
+                .ok_or_else(|| AppError::config("missing DESTINATIONS_JSON"))?,
+        ),
+    };
+
+    let destinations = serde_json::from_str::<Vec<DestinationConfig>>(&raw)
+        .map_err(|error| AppError::config(format!("invalid DESTINATIONS_JSON: {error}")))?;
+    unknown_destination_keys(variable, &raw, problems);
+    Ok(destinations)
 }
 
 #[cfg(test)]

@@ -168,7 +168,7 @@ async fn deliver_and_record(
             event_id = %job.event_id,
             destination = %job.destination_name,
             destination_url = %destination_url.url,
-            "destination missing from current config; using stored delivery job URL"
+            "destination missing from current config; using stored delivery job URL, signed with ROUTER_SIGNING_SECRET (a receiver that accepts only its own secret rejects it: keep a destination with its own secret configured until its deliveries have drained)"
         );
     }
 

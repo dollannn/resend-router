@@ -40,7 +40,7 @@ async fn main() -> AppResult<()> {
         tracing::error!(
             variable = problem.variable,
             problem = %problem.problem,
-            "invalid optional setting ignored; the feature it controls is off or at its default"
+            "configuration problem ignored; the setting it names is off, at its default, or ignored"
         );
     }
     // Names only: never a secret or its length.
