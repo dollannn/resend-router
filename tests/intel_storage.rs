@@ -913,3 +913,45 @@ async fn a_fact_lost_to_a_lock_wait_is_counted_as_dropped() {
 
     app.cleanup().await;
 }
+
+/// Round 6, S7: a lookup that started earlier but finished later never replaces a newer cached
+/// result.
+#[tokio::test]
+async fn an_older_lookup_never_replaces_a_newer_cached_one() {
+    use resend_router::intel::{dns::MailRecords, store};
+    let db = TestDb::new().await.with_intel_schema().await;
+    let domain = "raced.example";
+    let now = OffsetDateTime::now_utc();
+    let complete = common::healthy_records(domain);
+    let partial = MailRecords {
+        has_address: None,
+        ..common::healthy_records(domain)
+    };
+
+    store::save_dns(&db.pool, domain, now, &complete)
+        .await
+        .unwrap();
+    store::save_dns(&db.pool, domain, now - Duration::seconds(2), &partial)
+        .await
+        .unwrap();
+    let mut connection = db.pool.acquire().await.unwrap();
+    let cached = store::load_dns(&mut connection, domain)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(cached.records, complete);
+    assert_eq!(cached.checked_at.unix_timestamp(), now.unix_timestamp());
+
+    // A newer one still replaces it.
+    store::save_dns(&db.pool, domain, now + Duration::seconds(1), &partial)
+        .await
+        .unwrap();
+    let cached = store::load_dns(&mut connection, domain)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(cached.records, partial);
+    drop(connection);
+
+    db.cleanup().await;
+}

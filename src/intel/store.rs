@@ -675,6 +675,8 @@ pub async fn save_dns(
             has_address = EXCLUDED.has_address,
             spf_known = EXCLUDED.spf_known,
             spf = EXCLUDED.spf
+        -- A lookup that started earlier but finished later never replaces a newer result.
+        WHERE intel_domain_dns.checked_at <= EXCLUDED.checked_at
         "#,
     )
     .bind(domain)
