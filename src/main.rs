@@ -11,7 +11,8 @@ use resend_router::{
         recorder::Recorder,
         schema,
     },
-    maintenance, operator, web,
+    maintenance, operator,
+    web::{self, IntelSlot},
 };
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use std::{sync::Arc, time::Duration};
@@ -24,6 +25,10 @@ static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
 const INTEL_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(2);
 /// Limit for comparing the hash key with its stored check value at start.
 const KEY_CHECK_TIME_LIMIT: Duration = Duration::from_secs(5);
+/// A failed intelligence start is retried after this long, then after twice as long each
+/// time, up to `INTEL_RETRY_MAX_DELAY`, with no end.
+const INTEL_RETRY_FIRST_DELAY: Duration = Duration::from_secs(1);
+const INTEL_RETRY_MAX_DELAY: Duration = Duration::from_secs(300);
 
 #[tokio::main]
 async fn main() -> AppResult<()> {
@@ -65,9 +70,14 @@ async fn main() -> AppResult<()> {
         .timeout(config.delivery_timeout())
         .redirect(reqwest::redirect::Policy::none())
         .build()?;
-    let intel = build_intel(&config).await?;
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
-    let mut worker_handles = Vec::with_capacity(config.delivery_worker_count + 2);
+    let mut worker_handles = Vec::with_capacity(config.delivery_worker_count + 3);
+    // Intelligence: tried once now, as before, and retried in the background if a start step
+    // failed (a database blip at deploy); it comes on when they pass.
+    let intel_slot = IntelSlot::default();
+    if let Some(handle) = start_intel(&config, &intel_slot, shutdown_rx.clone()).await? {
+        worker_handles.push(handle);
+    }
 
     for worker_index in 0..config.delivery_worker_count {
         worker_handles.push(tokio::spawn(delivery::run_worker(
@@ -83,25 +93,17 @@ async fn main() -> AppResult<()> {
         worker_handles.push(tokio::spawn(maintenance::run(
             db.clone(),
             Arc::clone(&config),
-            intel.clone(),
+            Arc::clone(&intel_slot),
             client.clone(),
             shutdown_rx.clone(),
         )));
     }
 
-    // The recording task stops once the server (which holds the only queue sender) is gone,
-    // or recorder::DRAIN_TIME after shutdown starts.
-    let intel_with_recorder = intel.map(|intel| {
-        let (recorder, handle) = Recorder::spawn(Arc::clone(&intel), shutdown_rx.clone());
-        worker_handles.push(handle);
-        (intel, recorder)
-    });
-
     tracing::info!(bind = %config.server_bind, "resend-router listening");
 
     axum::serve(
         listener,
-        web::app(web::AppState::new(Arc::clone(&config), db).with_intel(intel_with_recorder)),
+        web::app(web::AppState::new(Arc::clone(&config), db).with_intel_slot(intel_slot)),
     )
     .with_graceful_shutdown(shutdown_signal(shutdown_tx.clone()))
     .await?;
@@ -121,29 +123,113 @@ async fn main() -> AppResult<()> {
     Ok(())
 }
 
-async fn build_intel(config: &Config) -> AppResult<Option<Arc<Intel>>> {
+/// What one try of intelligence's start steps (the schema step, the key check) gave.
+enum Prepared {
+    Ready(Arc<Intel>),
+    /// The key is not the stored data's: final, never retried.
+    Final,
+    /// A step failed (the database, a lock, a timeout): retried.
+    Retry(String),
+}
+
+/// Tries intelligence's start steps once and, if they pass, turns it on. If a step failed,
+/// returns the handle of a task that retries with a growing delay and no end, logging each
+/// failure at `warn`, and turns intelligence on when they pass; a key mismatch is final. The
+/// router starts at once either way.
+async fn start_intel(
+    config: &Arc<Config>,
+    slot: &IntelSlot,
+    shutdown: watch::Receiver<bool>,
+) -> AppResult<Option<tokio::task::JoinHandle<()>>> {
     let Some(intel_config) = &config.intel else {
         tracing::info!("email intelligence disabled (INTEL_HASH_KEY not set)");
         return Ok(None);
     };
-
     let pool = PgPoolOptions::new()
         .max_connections(intel_config.database_max_connections)
         .acquire_timeout(INTEL_ACQUIRE_TIMEOUT)
         .connect_lazy_with(intel::with_session_limits(
             config.database_url.parse::<PgConnectOptions>()?,
         ));
-    match schema::apply_within(&pool, schema::SchemaLimits::default()).await {
-        Ok(version) => tracing::info!(version, "email intelligence schema ready"),
-        Err(error) => {
-            tracing::error!(%error, "cannot prepare the email intelligence schema; intelligence is off");
-            return Ok(None);
+
+    match prepare_intel(config, &pool).await {
+        Prepared::Ready(intel) => Ok(Some(turn_on(slot, intel, shutdown))),
+        Prepared::Final => Ok(None),
+        Prepared::Retry(problem) => {
+            tracing::warn!(
+                problem,
+                retry_in_secs = INTEL_RETRY_FIRST_DELAY.as_secs(),
+                "email intelligence could not start; routing is unaffected, retrying"
+            );
+            let (config, slot) = (Arc::clone(config), Arc::clone(slot));
+            Ok(Some(tokio::spawn(retry_intel(
+                config, pool, slot, shutdown,
+            ))))
         }
+    }
+}
+
+async fn retry_intel(
+    config: Arc<Config>,
+    pool: sqlx::PgPool,
+    slot: IntelSlot,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    let mut delay = INTEL_RETRY_FIRST_DELAY;
+    for attempt in 2_u32.. {
+        tokio::select! {
+            _ = tokio::time::sleep(delay) => {}
+            _ = shutdown.changed() => return,
+        }
+        if *shutdown.borrow() {
+            return;
+        }
+        match prepare_intel(&config, &pool).await {
+            Prepared::Ready(intel) => {
+                tracing::info!(attempt, "email intelligence started after retrying");
+                // This task now waits for the recorder, so shutdown drains it.
+                let _ = turn_on(&slot, intel, shutdown).await;
+                return;
+            }
+            Prepared::Final => return,
+            Prepared::Retry(problem) => {
+                delay = (delay * 2).min(INTEL_RETRY_MAX_DELAY);
+                tracing::warn!(
+                    attempt,
+                    problem,
+                    retry_in_secs = delay.as_secs(),
+                    "email intelligence still could not start; retrying"
+                );
+            }
+        }
+    }
+}
+
+/// Starts the recorder and fills the slot. Returns the recorder's handle.
+fn turn_on(
+    slot: &IntelSlot,
+    intel: Arc<Intel>,
+    shutdown: watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
+    // The recording task stops once the server (which holds the only queue sender) is gone,
+    // or recorder::DRAIN_TIME after shutdown starts.
+    let (recorder, handle) = Recorder::spawn(Arc::clone(&intel), shutdown);
+    let _ = slot.set((intel, recorder));
+    handle
+}
+
+async fn prepare_intel(config: &Config, pool: &sqlx::PgPool) -> Prepared {
+    let Some(intel_config) = &config.intel else {
+        return Prepared::Final;
+    };
+    match schema::apply_within(pool, schema::SchemaLimits::default()).await {
+        Ok(version) => tracing::info!(version, "email intelligence schema ready"),
+        Err(error) => return Prepared::Retry(format!("cannot prepare the schema: {error}")),
     }
     // A different key makes every stored digest miss without an error: refuse to run with one.
     match tokio::time::timeout(
         KEY_CHECK_TIME_LIMIT,
-        keycheck::verify_or_record(&pool, &intel_config.hash_key),
+        keycheck::verify_or_record(pool, &intel_config.hash_key),
     )
     .await
     {
@@ -155,17 +241,17 @@ async fn build_intel(config: &Config) -> AppResult<Option<Arc<Intel>>> {
             tracing::error!(
                 "INTEL_HASH_KEY is not the key the stored intelligence data was made with (its check value differs); intelligence is off, routing is unaffected"
             );
-            return Ok(None);
+            return Prepared::Final;
         }
         Ok(Err(error)) => {
-            tracing::error!(%error, "cannot check INTEL_HASH_KEY against its stored check value; intelligence is off");
-            return Ok(None);
+            return Prepared::Retry(format!(
+                "cannot check INTEL_HASH_KEY against its stored check value: {error}"
+            ));
         }
         Err(_) => {
-            tracing::error!(
-                "checking INTEL_HASH_KEY against its stored check value took too long; intelligence is off"
+            return Prepared::Retry(
+                "checking INTEL_HASH_KEY against its stored check value took too long".to_string(),
             );
-            return Ok(None);
         }
     }
     let dns: Arc<dyn MailDns> = match HickoryMailDns::new() {
@@ -183,8 +269,7 @@ async fn build_intel(config: &Config) -> AppResult<Option<Arc<Intel>>> {
         mailbox_providers = lists().provider_count(),
         "email intelligence enabled"
     );
-
-    Ok(Some(Arc::new(Intel::new(intel_config, pool, dns))))
+    Prepared::Ready(Arc::new(Intel::new(intel_config, pool.clone(), dns)))
 }
 
 fn init_tracing() {

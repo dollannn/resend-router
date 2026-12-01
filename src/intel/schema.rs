@@ -8,7 +8,7 @@
 //! idempotent all the same. A released step is never edited: changes go in a new step.
 
 use crate::error::{AppError, AppResult};
-use sqlx::PgPool;
+use sqlx::{Executor, PgPool};
 use std::time::Duration;
 
 /// Advisory lock key for schema changes ("resendi1"); distinct from the sqlx migrator's.
@@ -63,13 +63,15 @@ const STEPS: &[(i32, &str)] = &[
 async fn apply_with(pool: &PgPool, limits: SchemaLimits) -> AppResult<i32> {
     let mut transaction = pool.begin().await?;
     // SET takes no bind parameters; the values are our own constants.
-    sqlx::raw_sql(&format!(
+    // `Executor::execute` with a `&str` is a simple query (several statements allowed), like
+    // `raw_sql`, whose future cannot be proven `Send` in a spawned task (the start is retried in
+    // one).
+    let limits_sql = format!(
         "SET LOCAL lock_timeout = '{}ms'; SET LOCAL statement_timeout = '{}ms'",
         limits.lock_timeout.as_millis(),
         limits.statement_timeout.as_millis()
-    ))
-    .execute(&mut *transaction)
-    .await?;
+    );
+    (&mut *transaction).execute(limits_sql.as_str()).await?;
     sqlx::query("SELECT pg_advisory_xact_lock($1)")
         .bind(SCHEMA_LOCK_KEY)
         .execute(&mut *transaction)
@@ -94,7 +96,7 @@ async fn apply_with(pool: &PgPool, limits: SchemaLimits) -> AppResult<i32> {
         if *version <= current {
             continue;
         }
-        sqlx::raw_sql(sql).execute(&mut *transaction).await?;
+        (&mut *transaction).execute(*sql).await?;
         sqlx::query("INSERT INTO intel_schema_version (version) VALUES ($1)")
             .bind(version)
             .execute(&mut *transaction)

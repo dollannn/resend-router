@@ -13,18 +13,20 @@ use axum::{
     http::{HeaderMap, StatusCode},
     routing::{get, post},
 };
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use tower_http::{timeout::TimeoutLayer, trace::TraceLayer};
+
+/// Email intelligence and the queue to its recording task, set once when intelligence comes
+/// on: at start, or later when a failed start step succeeds on retry (see `main`).
+pub type IntelSlot = Arc<OnceLock<(Arc<Intel>, Recorder)>>;
 
 #[derive(Clone)]
 pub struct AppState {
     pub config: Arc<Config>,
     pub db: Db,
     pub routes: Arc<RouteMatcher>,
-    /// Email intelligence; `None` unless configured.
-    pub intel: Option<Arc<Intel>>,
-    /// Queue to the recording task; set together with `intel`.
-    pub recorder: Option<Recorder>,
+    /// Empty unless intelligence is on.
+    pub intel_slot: IntelSlot,
 }
 
 impl AppState {
@@ -34,16 +36,29 @@ impl AppState {
             config,
             db,
             routes,
-            intel: None,
-            recorder: None,
+            intel_slot: IntelSlot::default(),
         }
     }
 
-    pub fn with_intel(mut self, intel: Option<(Arc<Intel>, Recorder)>) -> Self {
-        let (intel, recorder) = intel.unzip();
-        self.intel = intel;
-        self.recorder = recorder;
+    pub fn with_intel(self, intel: Option<(Arc<Intel>, Recorder)>) -> Self {
+        if let Some(intel) = intel {
+            let _ = self.intel_slot.set(intel);
+        }
         self
+    }
+
+    /// Shares `slot`, which may be set after the router started.
+    pub fn with_intel_slot(mut self, slot: IntelSlot) -> Self {
+        self.intel_slot = slot;
+        self
+    }
+
+    pub fn intel(&self) -> Option<&Arc<Intel>> {
+        self.intel_slot.get().map(|(intel, _)| intel)
+    }
+
+    pub fn recorder(&self) -> Option<&Recorder> {
+        self.intel_slot.get().map(|(_, recorder)| recorder)
     }
 }
 
@@ -52,7 +67,8 @@ pub fn app(state: AppState) -> Router {
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
         .route("/webhooks/resend", post(resend_webhook));
-    if state.intel.is_some() {
+    // Mounted when intelligence is configured; until it is on they answer 404, as when absent.
+    if state.config.intel.is_some() || state.intel().is_some() {
         router = router.merge(intel::http::routes(&state));
     }
 
@@ -89,7 +105,7 @@ async fn resend_webhook(
     // Route first, exactly as without intelligence. Then hand the event to the recording
     // queue without waiting: recording never delays or fails the answer.
     let status = route_webhook(&state, &headers, &body).await?;
-    if let Some(recorder) = &state.recorder {
+    if let Some(recorder) = state.recorder() {
         recorder.submit(&headers, &body);
     }
 

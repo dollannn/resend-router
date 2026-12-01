@@ -458,3 +458,169 @@ async fn an_operator_command_changes_no_schema_without_the_right_key() {
     assert_eq!(db.count("SELECT count(*) FROM intel_audit").await, 0);
     db.cleanup().await;
 }
+
+/// A TCP proxy to the test Postgres that drops the intelligence pool's connections (their
+/// startup message carries its `statement_timeout`) while `blocked` is set; the routing pool's
+/// connections always pass. The router must connect with `sslmode=disable`, so the startup
+/// message is the first thing it sends.
+async fn spawn_intel_blocking_proxy(
+    target: (String, u16),
+    blocked: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> u16 {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut client, _)) = listener.accept().await {
+            let (blocked, target) = (std::sync::Arc::clone(&blocked), target.clone());
+            tokio::spawn(async move {
+                let mut length = [0_u8; 4];
+                if client.read_exact(&mut length).await.is_err() {
+                    return;
+                }
+                let length = u32::from_be_bytes(length) as usize;
+                if !(8..=16_384).contains(&length) {
+                    return;
+                }
+                let mut rest = vec![0_u8; length - 4];
+                if client.read_exact(&mut rest).await.is_err() {
+                    return;
+                }
+                let intel = rest
+                    .windows(b"statement_timeout".len())
+                    .any(|window| window == b"statement_timeout");
+                if intel && blocked.load(std::sync::atomic::Ordering::SeqCst) {
+                    return; // dropped: the connection is refused
+                }
+                let Ok(mut server) =
+                    tokio::net::TcpStream::connect((target.0.as_str(), target.1)).await
+                else {
+                    return;
+                };
+                if server
+                    .write_all(&(length as u32).to_be_bytes())
+                    .await
+                    .is_err()
+                    || server.write_all(&rest).await.is_err()
+                {
+                    return;
+                }
+                let _ = tokio::io::copy_bidirectional(&mut client, &mut server).await;
+            });
+        }
+    });
+    port
+}
+
+async fn get_with_token(url: &str) -> u16 {
+    reqwest::Client::new()
+        .get(url)
+        .bearer_auth(common::CLIENT_TOKEN)
+        .send()
+        .await
+        .map(|response| response.status().as_u16())
+        .unwrap_or(0)
+}
+
+/// Round 7, item 4: the database refuses the intelligence pool's first connections, then
+/// accepts. Routing serves throughout; intelligence comes on by itself and records. (Several
+/// threads: `Server::wait_for` blocks its thread while the proxy must keep serving.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn intelligence_comes_on_when_its_database_comes_back() {
+    let db = TestDb::new().await;
+    let base = url::Url::parse(&std::env::var("TEST_DATABASE_URL").unwrap()).unwrap();
+    let target = (
+        base.host_str().unwrap().to_string(),
+        base.port().unwrap_or(5432),
+    );
+    let blocked = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let proxy_port = spawn_intel_blocking_proxy(target, std::sync::Arc::clone(&blocked)).await;
+    let mut proxied = base.clone();
+    proxied.set_host(Some("127.0.0.1")).unwrap();
+    proxied.set_port(Some(proxy_port)).unwrap();
+    proxied
+        .query_pairs_mut()
+        .append_pair("sslmode", "disable")
+        .append_pair("options[search_path]", &db.schema);
+    let mut env = Env::for_db(&db);
+    env.database_url = proxied.to_string();
+
+    let mut server = Server::start(&env);
+    assert!(
+        server.wait_for("resend-router listening", Duration::from_secs(30)),
+        "{}",
+        server.log()
+    );
+    assert!(
+        server
+            .log()
+            .contains("email intelligence could not start; routing is unaffected, retrying"),
+        "{}",
+        server.log()
+    );
+    let healthz = format!("http://{}/healthz", env.bind);
+    let sending = format!("http://{}/v1/health/sending", env.bind);
+    assert_eq!(get(&healthz).await, 204);
+    assert_eq!(get_with_token(&sending).await, 404, "not on yet");
+    // It keeps trying.
+    assert!(
+        server.wait_for(
+            "email intelligence still could not start",
+            Duration::from_secs(10)
+        ),
+        "{}",
+        server.log()
+    );
+
+    blocked.store(false, std::sync::atomic::Ordering::SeqCst);
+    let started = Instant::now();
+    loop {
+        assert_eq!(get(&healthz).await, 204, "routing serves throughout");
+        if get_with_token(&sending).await == 200 {
+            break;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "never came on: {}",
+            server.log()
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    assert!(server.wait_for(
+        "email intelligence started after retrying",
+        Duration::from_secs(1)
+    ));
+
+    // A fact arriving now is recorded.
+    let body = common::event_body(
+        "email.delivered",
+        "Other <hello@other.example>",
+        "someone@customer.example",
+        None,
+    );
+    let timestamp = time::OffsetDateTime::now_utc().unix_timestamp().to_string();
+    let status = reqwest::Client::new()
+        .post(format!("http://{}/webhooks/resend", env.bind))
+        .header("content-type", "application/json")
+        .header("svix-id", "msg_after_retry")
+        .header("svix-timestamp", &timestamp)
+        .header(
+            "svix-signature",
+            common::svix_signature("msg_after_retry", &timestamp, &body),
+        )
+        .body(body)
+        .send()
+        .await
+        .unwrap()
+        .status()
+        .as_u16();
+    assert_eq!(status, 204, "unmatched, so not routed");
+    let started = Instant::now();
+    while db.count("SELECT count(*) FROM intel_facts").await == 0 {
+        assert!(started.elapsed() < Duration::from_secs(5), "never recorded");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    server.stop();
+    db.cleanup().await;
+}

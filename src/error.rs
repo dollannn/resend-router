@@ -20,6 +20,10 @@ pub enum AppError {
     #[error("rate limit exceeded for intel client `{0}`")]
     RateLimited(String),
 
+    /// Email intelligence is configured but not on (yet): its routes answer as if absent.
+    #[error("not found")]
+    NotFound,
+
     #[error("database error: {0}")]
     Database(#[from] sqlx::Error),
 
@@ -56,6 +60,7 @@ impl AppError {
             AppError::BadRequest(_) | AppError::Signature(_) => StatusCode::BAD_REQUEST,
             AppError::Unauthorized => StatusCode::UNAUTHORIZED,
             AppError::RateLimited(_) => StatusCode::TOO_MANY_REQUESTS,
+            AppError::NotFound => StatusCode::NOT_FOUND,
         }
     }
 
@@ -70,6 +75,7 @@ impl AppError {
             AppError::Signature(_) => "invalid webhook signature",
             AppError::Unauthorized => "unauthorized",
             AppError::RateLimited(_) => "rate limit exceeded",
+            AppError::NotFound => "not found",
         }
     }
 }

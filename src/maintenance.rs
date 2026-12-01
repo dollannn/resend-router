@@ -10,6 +10,7 @@ use crate::{
         health, prune, refresh,
     },
     retention,
+    web::IntelSlot,
 };
 use sqlx::PgPool;
 use std::{sync::Arc, time::Duration};
@@ -31,12 +32,12 @@ pub fn is_needed(config: &Config) -> bool {
 pub async fn run(
     db: Db,
     config: Arc<Config>,
-    intel: Option<Arc<Intel>>,
+    intel_slot: IntelSlot,
     client: reqwest::Client,
     mut shutdown: watch::Receiver<bool>,
 ) {
     tracing::info!(
-        intel = intel.is_some(),
+        intel = intel_slot.get().is_some(),
         event_retention_days = config.event_retention_days,
         "maintenance task started"
     );
@@ -52,7 +53,8 @@ pub async fn run(
             break;
         }
 
-        if let Some(intel) = &intel {
+        // Intelligence may come on after start (a start step that succeeded on retry).
+        if let Some((intel, _)) = intel_slot.get() {
             if !backfilled {
                 backfilled = run_backfill(intel, &shutdown).await;
             }

@@ -70,11 +70,9 @@ async fn require_client(
     Ok(next.run(request).await)
 }
 
+/// Not on (yet): the routes answer 404, as when intelligence is not configured.
 fn intel(state: &AppState) -> Result<&Arc<Intel>, AppError> {
-    state
-        .intel
-        .as_ref()
-        .ok_or_else(|| AppError::bad_request("email intelligence is not enabled"))
+    state.intel().ok_or(AppError::NotFound)
 }
 
 async fn check_address(
@@ -120,8 +118,7 @@ async fn sending_health(
 ) -> Result<Json<health::SendingHealth>, AppError> {
     let intel = intel(&state)?;
     let recording = state
-        .recorder
-        .as_ref()
+        .recorder()
         .map(|recorder| health::RecordingStats {
             dropped_since_start: recorder.dropped(),
             pending: recorder.pending(),
