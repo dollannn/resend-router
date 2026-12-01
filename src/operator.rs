@@ -84,9 +84,9 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
         // A value is never another option: `--reason --dry-run` must not become a real run
         // with the reason "--dry-run".
         let mut value = |name: &str| match inline.clone().or_else(|| rest.next().cloned()) {
-            Some(value) if value.starts_with("--") => Err(format!(
-                "{name} needs a value, not another option (quote a reason that starts with --)"
-            )),
+            Some(value) if value.starts_with("--") => {
+                Err(format!("{name} needs a value, not another option"))
+            }
             Some(value) => Ok(value),
             None => Err(format!("{name} needs a value")),
         };
@@ -415,6 +415,52 @@ mod tests {
         ] {
             let error = parse(&args(list)).unwrap_err();
             assert!(error.contains("not another option"), "{list:?}: {error}");
+        }
+
+        // Round 7: the closing quote placed late puts the option inside the reason.
+        for reason in [
+            "ticket 123 --dry-run",
+            "--dry-run ticket 123",
+            "outage--allow-long-range",
+            "ticket 123 --x",
+        ] {
+            for list in [
+                vec!["forget-address", "--reason", reason],
+                vec![
+                    "forget-bounces",
+                    "--from",
+                    "2026-11-28T10:00:00Z",
+                    "--to",
+                    "2026-11-28T14:00:00Z",
+                    "--reason",
+                    reason,
+                ],
+            ] {
+                let error = parse(&args(&list)).unwrap_err();
+                assert!(
+                    error.contains("must not contain an option")
+                        || error.contains("not another option"),
+                    "{reason}: {error}"
+                );
+                assert!(
+                    !error.contains("ticket"),
+                    "the reason was repeated: {error}"
+                );
+                assert!(
+                    !error.contains("outage"),
+                    "the reason was repeated: {error}"
+                );
+            }
+        }
+        // A dash, a double dash before a digit or a space, is fine.
+        for reason in ["ticket 123 - outage", "range 10--14 UTC", "a -- b"] {
+            assert!(
+                matches!(
+                    parse(&args(&["forget-address", "--reason", reason])),
+                    Ok(Command::ForgetAddress { .. })
+                ),
+                "{reason}"
+            );
         }
     }
 

@@ -27,11 +27,20 @@ pub const MAX_REASON_LEN: usize = 500;
 const LOCK_TIMEOUT_MS: u64 = 5_000;
 const STATEMENT_TIMEOUT_MS: u64 = 60_000;
 
-/// The operator's reason, checked: not blank, at most [`MAX_REASON_LEN`] characters, and
-/// nothing that looks like an address (`@`) or a digest (32 or more hex digits in a row), so
-/// the audit row cannot end up holding one.
+/// The operator's reason, checked: not blank, at most [`MAX_REASON_LEN`] characters, nothing
+/// that looks like an address (`@`) or a digest (32 or more hex digits in a row), so the audit
+/// row cannot end up holding one, and nothing that looks like an option (`--` and a letter): a
+/// closing quote placed late, as in `--reason "ticket 123 --dry-run"`, must not make the
+/// option part of the reason and the run a real one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Reason(String);
+
+/// `--` followed by an ASCII letter anywhere.
+fn contains_option(text: &str) -> bool {
+    text.as_bytes()
+        .windows(3)
+        .any(|window| window[0] == b'-' && window[1] == b'-' && window[2].is_ascii_alphabetic())
+}
 
 impl Reason {
     /// The error never quotes the text.
@@ -44,6 +53,12 @@ impl Reason {
             return Err(format!(
                 "--reason must be at most {MAX_REASON_LEN} characters"
             ));
+        }
+        if contains_option(text) {
+            return Err(
+                "--reason must not contain an option (`--` followed by a letter): check where the reason's closing quote is; nothing was run"
+                    .to_string(),
+            );
         }
         if text.contains('@') {
             return Err(
