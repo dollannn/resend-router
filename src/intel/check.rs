@@ -244,6 +244,11 @@ fn fresh_cached(
 /// bounded by `AFTER_ANSWER_WRITE_LIMIT`; a failure is logged and changes no answer. (Before,
 /// they were awaited first: under pool contention, or a row lock held by a forget, a computed
 /// refusal became the fail-open fallback.)
+///
+/// At most one such task runs per domain (a second would write the same thing) and at most
+/// [`MAX_FOLLOW_UP_WRITES`] across domains, so a burst of checks of one domain whose row is
+/// locked cannot take the pool's connections. A write that is skipped for that is not an
+/// error: the task in flight, the next check or the periodic refresh does it.
 fn write_after_answer(
     intel: &Intel,
     domain: &str,
@@ -254,9 +259,17 @@ fn write_after_answer(
     if !touch_cache && learned_write.is_none() {
         return;
     }
+    let Some(guard) = intel.follow_ups.try_start(domain) else {
+        tracing::debug!(
+            domain,
+            "follow-up write skipped: one is running for this domain, or the limit is reached"
+        );
+        return;
+    };
     let pool = intel.pool.clone();
     let domain = domain.to_string();
     tokio::spawn(async move {
+        let _guard = guard;
         let writes = async {
             if touch_cache && let Err(error) = store::touch_dns(&pool, &domain, now).await {
                 tracing::warn!(%error, domain, "failed to mark cached mail records as read");
@@ -289,6 +302,74 @@ fn write_after_answer(
             );
         }
     });
+}
+
+/// Follow-up writes running across domains, at most.
+pub const MAX_FOLLOW_UP_WRITES: usize = 2;
+
+/// Which domains have a follow-up write running; see [`write_after_answer`].
+pub struct FollowUps {
+    domains: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+    permits: Arc<tokio::sync::Semaphore>,
+    running: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl Default for FollowUps {
+    fn default() -> Self {
+        Self {
+            domains: Arc::default(),
+            permits: Arc::new(tokio::sync::Semaphore::new(MAX_FOLLOW_UP_WRITES)),
+            running: Arc::default(),
+        }
+    }
+}
+
+/// Releases a follow-up write's domain and permit when its task ends, however it ends.
+pub struct FollowUpGuard {
+    domains: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+    domain: String,
+    running: Arc<std::sync::atomic::AtomicUsize>,
+    _permit: tokio::sync::OwnedSemaphorePermit,
+}
+
+impl Drop for FollowUpGuard {
+    fn drop(&mut self) {
+        match self.domains.lock() {
+            Ok(mut domains) => domains.remove(&self.domain),
+            Err(poisoned) => poisoned.into_inner().remove(&self.domain),
+        };
+        self.running
+            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+impl FollowUps {
+    /// A guard for a new follow-up write for `domain`, or `None` when one is running for it or
+    /// [`MAX_FOLLOW_UP_WRITES`] are running.
+    pub fn try_start(&self, domain: &str) -> Option<FollowUpGuard> {
+        let mut domains = match self.domains.lock() {
+            Ok(domains) => domains,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if domains.contains(domain) {
+            return None;
+        }
+        let permit = Arc::clone(&self.permits).try_acquire_owned().ok()?;
+        domains.insert(domain.to_string());
+        self.running
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Some(FollowUpGuard {
+            domains: Arc::clone(&self.domains),
+            domain: domain.to_string(),
+            running: Arc::clone(&self.running),
+            _permit: permit,
+        })
+    }
+
+    /// Follow-up writes running now.
+    pub fn running(&self) -> usize {
+        self.running.load(std::sync::atomic::Ordering::SeqCst)
+    }
 }
 
 /// Joins or starts the domain's lookup and waits for it at most `wait`. A lookup still under

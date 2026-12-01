@@ -10,7 +10,13 @@ use common::{
 };
 use resend_router::intel::lookup::MAX_LOOKUPS_IN_FLIGHT;
 use serde_json::{Value, json};
-use std::time::{Duration, Instant};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+    time::{Duration, Instant},
+};
 
 const PROMISE: Duration = Duration::from_millis(1_200);
 const SENDER: &str = "Stable <noreply@stable.example>";
@@ -483,6 +489,133 @@ async fn the_relookup_is_capped_fair_and_survives_failures() {
         .await
         .unwrap();
     assert_eq!((stopped.lookups, stopped.domains), (0, 0));
+
+    app.cleanup().await;
+}
+
+/// Round 7, item 1: 100 concurrent checks of one domain whose learned state is due a write,
+/// with the row held by another session: one follow-up write waits, every check answers within
+/// its promise, another domain's check and another address's fact still get a connection, and
+/// the write lands once the row is free.
+#[tokio::test]
+async fn a_burst_of_checks_of_a_locked_domain_runs_one_follow_up_write() {
+    let app = app().await;
+    let intel = app.intel.clone().unwrap();
+    let domain = "burst-locked.example";
+    for local in ["a", "b", "c"] {
+        app.send_event(
+            "email.bounced",
+            SENDER,
+            &format!("{local}@{domain}"),
+            Some("Permanent"),
+        )
+        .await;
+    }
+    app.dns
+        .set(domain, StubAnswer::Records(throwaway_records(domain)));
+    let state = || {
+        let pool = app.db.pool.clone();
+        async move {
+            sqlx::query_scalar::<_, String>(
+                "SELECT learned_state FROM intel_domains WHERE domain = $1",
+            )
+            .bind(domain)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        }
+    };
+    assert_eq!(state().await, "suspect");
+
+    let mut holder = app.db.pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM intel_domains WHERE domain = $1 FOR UPDATE")
+        .bind(domain)
+        .execute(&mut *holder)
+        .await
+        .unwrap();
+    let locked_at = Instant::now();
+
+    // Watch how many follow-up writes run while the burst is answered.
+    let most = Arc::new(AtomicUsize::new(0));
+    let watching = Arc::new(AtomicBool::new(true));
+    let watcher = {
+        let (intel, most, watching) =
+            (Arc::clone(&intel), Arc::clone(&most), Arc::clone(&watching));
+        tokio::spawn(async move {
+            while watching.load(Ordering::SeqCst) {
+                most.fetch_max(intel.follow_ups.running(), Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+    };
+    let mut checks = tokio::task::JoinSet::new();
+    for index in 0..100 {
+        let request = app
+            .http
+            .post(format!("{}/v1/check", app.base_url))
+            .header("content-type", "application/json")
+            .bearer_auth(CLIENT_TOKEN)
+            .body(
+                serde_json::to_vec(
+                    &json!({ "address": format!("user-{index}@{domain}"), "purpose": "signup" }),
+                )
+                .unwrap(),
+            );
+        checks.spawn(async move {
+            let started = Instant::now();
+            let response = request.send().await.unwrap();
+            let body = serde_json::from_slice::<Value>(&response.bytes().await.unwrap()).unwrap();
+            (body, started.elapsed())
+        });
+    }
+    while let Some(result) = checks.join_next().await {
+        let (body, elapsed) = result.unwrap();
+        assert_verdict(
+            &body,
+            "refuse",
+            &["domain_blocked", "domain_throwaway_pattern"],
+        );
+        assert!(elapsed < PROMISE, "answered in {elapsed:?}");
+    }
+
+    // The pool still serves another domain's check and another address's fact.
+    let (other, elapsed) = timed_check(&app, "someone@other-healthy.example", "signup").await;
+    assert_verdict(&other, "allow", &[]);
+    assert!(elapsed < PROMISE, "{elapsed:?}");
+    let facts = app.db.count("SELECT count(*) FROM intel_facts").await;
+    app.send_event("email.delivered", SENDER, "someone@recorded.example", None)
+        .await;
+    assert_eq!(
+        app.db.count("SELECT count(*) FROM intel_facts").await,
+        facts + 1
+    );
+    assert_eq!(app.recorder.as_ref().unwrap().dropped(), 0);
+
+    watching.store(false, Ordering::SeqCst);
+    watcher.await.unwrap();
+    assert_eq!(
+        most.load(Ordering::SeqCst),
+        1,
+        "one follow-up write at a time"
+    );
+    assert_eq!(state().await, "suspect", "still held");
+    // Within the write's 2 s lock timeout, so the waiting write is the one that lands.
+    assert!(
+        locked_at.elapsed() < Duration::from_millis(1_800),
+        "{:?}",
+        locked_at.elapsed()
+    );
+    holder.rollback().await.unwrap();
+
+    let waiting = Instant::now();
+    while state().await != "blocked" {
+        assert!(
+            waiting.elapsed() < Duration::from_secs(3),
+            "the write never landed"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(intel.follow_ups.running(), 0);
 
     app.cleanup().await;
 }

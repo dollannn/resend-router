@@ -59,6 +59,8 @@ pub struct Intel {
     pub dns: Arc<dyn MailDns>,
     /// Lookups started by checks, some of which outlive their check.
     pub lookups: lookup::Lookups,
+    /// Checks' follow-up writes running now.
+    pub follow_ups: check::FollowUps,
     pub alert_webhook_url: Option<String>,
 }
 
@@ -73,6 +75,7 @@ impl Intel {
             ),
             dns,
             lookups: lookup::Lookups::default(),
+            follow_ups: check::FollowUps::default(),
             alert_webhook_url: config.alert_webhook_url.clone(),
         }
     }
