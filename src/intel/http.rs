@@ -91,7 +91,7 @@ async fn check_address(
     })?;
 
     let started = Instant::now();
-    let outcome = check::check(intel, &request.address, request.purpose).await;
+    let outcome = check::check(intel, &client, &request.address, request.purpose).await;
     let reasons = outcome
         .response
         .reasons

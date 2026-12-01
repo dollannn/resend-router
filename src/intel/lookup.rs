@@ -8,11 +8,17 @@
 //! - **A cap on running lookups.** At most [`MAX_LOOKUPS_IN_FLIGHT`] run at once. A lookup that
 //!   finds none free waits for one (a check waits only within its own DNS limit); at most
 //!   [`MAX_LOOKUPS_PENDING`] domains are running or waiting, beyond that a check answers at once.
+//! - **A share per client.** Every lookup belongs to the client that started it (the check's
+//!   client; the maintenance task is a client of its own, [`MAINTENANCE_CLIENT`]). A client may
+//!   hold at most half of the pending entries, always, so that half of the queue is there for
+//!   whoever comes next; and at most half of the slots while another client is waiting for one.
+//!   A client alone gets all the slots. So one client's burst of new domains cannot make every
+//!   other product's new domain `domain_unknown`.
 //! - **The answer first.** The result is handed to whoever waits before it is cached; the cache
 //!   write is best effort and never delays or changes an answer.
 //!
-//! Each lookup runs in a task of its own; its permit and its entry are released when the task
-//! ends, whether the lookup succeeded, failed, panicked or was abandoned.
+//! Each lookup runs in a task of its own; its slot and its entry are released when the task
+//! ends, whether the lookup succeeded, failed, panicked, was abandoned, or never got a slot.
 
 use super::{
     dns::{DnsLookupError, MailDns, MailRecords},
@@ -26,19 +32,22 @@ use std::{
 };
 use time::OffsetDateTime;
 use tokio::{
-    sync::{Semaphore, watch},
+    sync::{Notify, watch},
     time::Instant,
 };
 
 /// At most this many lookups run at once.
 pub const MAX_LOOKUPS_IN_FLIGHT: usize = 32;
-/// At most this many domains have a lookup running or waiting for a permit. A check for
+/// At most this many domains have a lookup running or waiting for a slot. A check for
 /// another domain then answers at once with `domain_unknown` (logged as `dns: busy`).
 pub const MAX_LOOKUPS_PENDING: usize = 256;
+/// The client name of the maintenance task's lookups. Configured client names cannot contain
+/// parentheses, so it is never a product's.
+pub const MAINTENANCE_CLIENT: &str = "(maintenance)";
 /// A running lookup is abandoned after this long. The real resolver bounds itself sooner
 /// (`dns::LOOKUP_TIME_LIMIT`); this bounds any resolver.
 pub const BACKGROUND_LOOKUP_LIMIT: Duration = Duration::from_secs(10);
-/// A lookup waiting for a permit gives up after this long.
+/// A lookup waiting for a slot gives up after this long.
 pub const PERMIT_WAIT_LIMIT: Duration = Duration::from_secs(10);
 /// Limit for caching a result (best effort, after the answer).
 pub const CACHE_WRITE_LIMIT: Duration = Duration::from_secs(3);
@@ -48,7 +57,7 @@ pub type LookupResult = Result<MailRecords, DnsLookupError>;
 /// Where a domain's lookup is.
 #[derive(Debug, Clone)]
 pub enum Progress {
-    /// Waiting for a permit.
+    /// Waiting for a slot.
     Waiting,
     Running,
     Done(LookupResult),
@@ -58,19 +67,155 @@ pub enum Progress {
 #[derive(Debug, Clone)]
 pub enum Waited {
     Done(LookupResult),
-    /// The lookup was still waiting for a permit; it goes on.
+    /// The lookup was still waiting for a slot; it goes on.
     StillWaiting,
     /// The lookup was still running; it goes on.
     StillRunning,
-    /// Too many lookups pending; none was started.
+    /// Too many lookups pending, in all or for this client; none was started.
     Full,
 }
 
-type Pending = Arc<Mutex<HashMap<String, watch::Receiver<Progress>>>>;
+struct PendingLookup {
+    progress: watch::Receiver<Progress>,
+    client: String,
+}
+
+type Pending = Arc<Mutex<HashMap<String, PendingLookup>>>;
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    match mutex.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
+/// The running slots, shared fairly between clients.
+struct Slots {
+    max: usize,
+    state: Mutex<SlotState>,
+    changed: Notify,
+}
+
+#[derive(Default)]
+struct SlotState {
+    running: HashMap<String, usize>,
+    waiting: HashMap<String, usize>,
+}
+
+impl SlotState {
+    fn total_running(&self) -> usize {
+        self.running.values().sum()
+    }
+}
+
+impl Slots {
+    fn new(max: usize) -> Self {
+        Self {
+            max,
+            state: Mutex::default(),
+            changed: Notify::new(),
+        }
+    }
+
+    /// Half of the slots, at least one.
+    fn share(&self) -> usize {
+        (self.max / 2).max(1)
+    }
+
+    /// A free slot may go to `client` if it holds less than its share, or if no other client
+    /// is waiting for one.
+    fn may_take(&self, state: &SlotState, client: &str) -> bool {
+        if state.total_running() >= self.max {
+            return false;
+        }
+        let running = state.running.get(client).copied().unwrap_or(0);
+        running < self.share()
+            || state
+                .waiting
+                .iter()
+                .all(|(other, count)| other == client || *count == 0)
+    }
+
+    /// Waits until `client` may take a slot, then takes it.
+    async fn acquire(self: &Arc<Self>, client: &str) -> SlotGuard {
+        let _waiting = WaitingGuard::new(Arc::clone(self), client);
+        loop {
+            let changed = self.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            {
+                let mut state = lock(&self.state);
+                if self.may_take(&state, client) {
+                    *state.running.entry(client.to_string()).or_default() += 1;
+                    return SlotGuard {
+                        slots: Arc::clone(self),
+                        client: client.to_string(),
+                    };
+                }
+            }
+            changed.await;
+        }
+    }
+}
+
+/// Counts a waiting lookup while it waits (also when its wait is cancelled).
+struct WaitingGuard {
+    slots: Arc<Slots>,
+    client: String,
+}
+
+impl WaitingGuard {
+    fn new(slots: Arc<Slots>, client: &str) -> Self {
+        *lock(&slots.state)
+            .waiting
+            .entry(client.to_string())
+            .or_default() += 1;
+        Self {
+            slots,
+            client: client.to_string(),
+        }
+    }
+}
+
+impl Drop for WaitingGuard {
+    fn drop(&mut self) {
+        {
+            let mut state = lock(&self.slots.state);
+            if let Some(count) = state.waiting.get_mut(&self.client) {
+                *count -= 1;
+                if *count == 0 {
+                    state.waiting.remove(&self.client);
+                }
+            }
+        }
+        // Someone else may now take a slot it could not before.
+        self.slots.changed.notify_waiters();
+    }
+}
+
+/// A running lookup's slot.
+struct SlotGuard {
+    slots: Arc<Slots>,
+    client: String,
+}
+
+impl Drop for SlotGuard {
+    fn drop(&mut self) {
+        {
+            let mut state = lock(&self.slots.state);
+            if let Some(count) = state.running.get_mut(&self.client) {
+                *count -= 1;
+                if *count == 0 {
+                    state.running.remove(&self.client);
+                }
+            }
+        }
+        self.slots.changed.notify_waiters();
+    }
+}
 
 pub struct Lookups {
-    permits: Arc<Semaphore>,
-    max_in_flight: usize,
+    slots: Arc<Slots>,
     pending: Pending,
     abandon_after: Duration,
 }
@@ -78,13 +223,6 @@ pub struct Lookups {
 impl Default for Lookups {
     fn default() -> Self {
         Self::new(MAX_LOOKUPS_IN_FLIGHT, BACKGROUND_LOOKUP_LIMIT)
-    }
-}
-
-fn lock(pending: &Pending) -> MutexGuard<'_, HashMap<String, watch::Receiver<Progress>>> {
-    match pending.lock() {
-        Ok(guard) => guard,
-        Err(poisoned) => poisoned.into_inner(),
     }
 }
 
@@ -103,36 +241,54 @@ impl Drop for PendingEntry {
 impl Lookups {
     pub fn new(max_in_flight: usize, abandon_after: Duration) -> Self {
         Self {
-            permits: Arc::new(Semaphore::new(max_in_flight)),
-            max_in_flight,
+            slots: Arc::new(Slots::new(max_in_flight)),
             pending: Arc::default(),
             abandon_after,
         }
     }
 
-    /// Lookups running now (holding a permit).
+    /// Lookups running now (holding a slot).
     pub fn in_flight(&self) -> usize {
-        self.max_in_flight
-            .saturating_sub(self.permits.available_permits())
+        lock(&self.slots.state).total_running()
     }
 
-    /// Domains with a lookup running, waiting for a permit, or being cached.
+    /// Lookups `client` is running now.
+    pub fn in_flight_for(&self, client: &str) -> usize {
+        lock(&self.slots.state)
+            .running
+            .get(client)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Domains with a lookup running, waiting for a slot, or being cached.
     pub fn pending(&self) -> usize {
         lock(&self.pending).len()
+    }
+
+    /// Of those, the ones `client` started.
+    pub fn pending_for(&self, client: &str) -> usize {
+        lock(&self.pending)
+            .values()
+            .filter(|lookup| lookup.client == client)
+            .count()
     }
 
     /// Lookups whose result was handed out and is being cached now.
     pub fn caching(&self) -> usize {
         lock(&self.pending)
             .values()
-            .filter(|progress| matches!(&*progress.borrow(), Progress::Done(_)))
+            .filter(|lookup| matches!(&*lookup.progress.borrow(), Progress::Done(_)))
             .count()
     }
 
-    /// Joins the lookup of `domain` already under way, or starts one, and waits for its result
-    /// at most `wait`. A lookup still under way then goes on and caches its result.
+    /// Joins the lookup of `domain` already under way, or starts one for `client`, and waits
+    /// for its result at most `wait`. A lookup still under way then goes on and caches its
+    /// result. A new lookup is refused (`Full`) when [`MAX_LOOKUPS_PENDING`] are pending, or
+    /// `client` already started half of them.
     pub async fn lookup(
         &self,
+        client: &str,
         dns: Arc<dyn MailDns>,
         pool: PgPool,
         domain: &str,
@@ -141,15 +297,26 @@ impl Lookups {
         let deadline = Instant::now() + wait;
         let mut progress = {
             let mut pending = lock(&self.pending);
-            match pending.get(domain) {
-                Some(progress) => progress.clone(),
-                None if pending.len() >= MAX_LOOKUPS_PENDING => return Waited::Full,
-                None => {
-                    let (sender, progress) = watch::channel(Progress::Waiting);
-                    pending.insert(domain.to_string(), progress.clone());
-                    self.spawn(sender, dns, pool, domain.to_string());
-                    progress
+            if let Some(lookup) = pending.get(domain) {
+                lookup.progress.clone()
+            } else {
+                let mine = pending
+                    .values()
+                    .filter(|lookup| lookup.client == client)
+                    .count();
+                if pending.len() >= MAX_LOOKUPS_PENDING || mine >= MAX_LOOKUPS_PENDING / 2 {
+                    return Waited::Full;
                 }
+                let (sender, progress) = watch::channel(Progress::Waiting);
+                pending.insert(
+                    domain.to_string(),
+                    PendingLookup {
+                        progress: progress.clone(),
+                        client: client.to_string(),
+                    },
+                );
+                self.spawn(sender, client, dns, pool, domain.to_string());
+                progress
             }
         };
 
@@ -182,11 +349,13 @@ impl Lookups {
     fn spawn(
         &self,
         sender: watch::Sender<Progress>,
+        client: &str,
         dns: Arc<dyn MailDns>,
         pool: PgPool,
         domain: String,
     ) {
-        let permits = Arc::clone(&self.permits);
+        let slots = Arc::clone(&self.slots);
+        let client = client.to_string();
         let entry = PendingEntry {
             pending: Arc::clone(&self.pending),
             domain: domain.clone(),
@@ -194,25 +363,25 @@ impl Lookups {
         let abandon_after = self.abandon_after;
         tokio::spawn(async move {
             let _entry = entry;
-            let permit =
-                match tokio::time::timeout(PERMIT_WAIT_LIMIT, permits.acquire_owned()).await {
-                    Ok(Ok(permit)) => permit,
-                    _ => {
-                        tracing::warn!(
-                            domain,
-                            max_in_flight = MAX_LOOKUPS_IN_FLIGHT,
-                            "no mail record lookup slot came free; not looked up"
-                        );
-                        sender.send_replace(Progress::Done(Err(DnsLookupError::Failed(
-                            "no lookup slot came free".to_string(),
-                        ))));
-                        return;
-                    }
-                };
+            let slot = match tokio::time::timeout(PERMIT_WAIT_LIMIT, slots.acquire(&client)).await {
+                Ok(slot) => slot,
+                Err(_) => {
+                    tracing::warn!(
+                        domain,
+                        client,
+                        max_in_flight = slots.max,
+                        "no mail record lookup slot came free; not looked up"
+                    );
+                    sender.send_replace(Progress::Done(Err(DnsLookupError::Failed(
+                        "no lookup slot came free".to_string(),
+                    ))));
+                    return;
+                }
+            };
             sender.send_replace(Progress::Running);
             let started_at = OffsetDateTime::now_utc();
             let result = look_up(dns.as_ref(), &domain, abandon_after).await;
-            drop(permit);
+            drop(slot);
 
             // The answer first; nobody waits for the cache.
             let waiting = sender.receiver_count() > 1;

@@ -11,7 +11,7 @@
 use super::{
     Intel,
     dns::{assess, cache_ttl},
-    lookup::{BACKGROUND_LOOKUP_LIMIT, PERMIT_WAIT_LIMIT, Waited},
+    lookup::{BACKGROUND_LOOKUP_LIMIT, MAINTENANCE_CLIENT, PERMIT_WAIT_LIMIT, Waited},
     store,
 };
 use crate::error::AppResult;
@@ -133,6 +133,7 @@ async fn relook_blocked(
         let waited = intel
             .lookups
             .lookup(
+                MAINTENANCE_CLIENT,
                 Arc::clone(&intel.dns),
                 intel.pool.clone(),
                 &domain,

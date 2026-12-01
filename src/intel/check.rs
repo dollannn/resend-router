@@ -70,7 +70,9 @@ pub struct CheckOutcome {
     pub degraded: Option<&'static str>,
 }
 
-pub async fn check(intel: &Intel, address: &str, purpose: Purpose) -> CheckOutcome {
+/// Judges `address` for `purpose`. `client` is the authenticated client's name: its lookups
+/// count against its share (see `intel::lookup`).
+pub async fn check(intel: &Intel, client: &str, address: &str, purpose: Purpose) -> CheckOutcome {
     let deadline = Instant::now() + CHECK_TIME_LIMIT;
     if address.len() > MAX_INPUT_ADDRESS_LEN {
         return invalid(purpose, String::new(), false);
@@ -85,8 +87,11 @@ pub async fn check(intel: &Intel, address: &str, purpose: Purpose) -> CheckOutco
     let domain = normalized.domain().to_string();
     let hash = intel.hasher.hash(&normalized);
 
-    match tokio::time::timeout_at(deadline, evaluate(intel, &hash, &domain, purpose, deadline))
-        .await
+    match tokio::time::timeout_at(
+        deadline,
+        evaluate(intel, client, &hash, &domain, purpose, deadline),
+    )
+    .await
     {
         Ok(Ok(outcome)) => outcome,
         Ok(Err(error)) => {
@@ -119,6 +124,7 @@ fn learned_from(stored: &StoredEvidence, domain: &str, dns: DnsOutcome) -> Optio
 
 async fn evaluate(
     intel: &Intel,
+    client: &str,
     hash: &str,
     domain: &str,
     purpose: Purpose,
@@ -168,7 +174,7 @@ async fn evaluate(
                     .saturating_duration_since(Instant::now())
                     .saturating_sub(AFTER_DNS_RESERVE),
             );
-            (dns, dns_source) = look_up(intel, domain, wait).await;
+            (dns, dns_source) = look_up(intel, client, domain, wait).await;
             learned = learned_from(&stored, domain, dns);
             evidence.dns = dns;
             evidence.learned_state = learned.map_or(DomainState::Ok, |learned| learned.state);
@@ -374,10 +380,21 @@ impl FollowUps {
 
 /// Joins or starts the domain's lookup and waits for it at most `wait`. A lookup still under
 /// way then goes on in the background and caches its result for the next check.
-async fn look_up(intel: &Intel, domain: &str, wait: Duration) -> (DnsOutcome, &'static str) {
+async fn look_up(
+    intel: &Intel,
+    client: &str,
+    domain: &str,
+    wait: Duration,
+) -> (DnsOutcome, &'static str) {
     let waited = intel
         .lookups
-        .lookup(Arc::clone(&intel.dns), intel.pool.clone(), domain, wait)
+        .lookup(
+            client,
+            Arc::clone(&intel.dns),
+            intel.pool.clone(),
+            domain,
+            wait,
+        )
         .await;
     match waited {
         Waited::Done(Ok(records)) if records.is_entirely_unknown() => {
