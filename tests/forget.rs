@@ -568,21 +568,61 @@ async fn a_forget_while_the_recorder_writes_loses_nothing() {
             .unwrap(),
         );
     }
-    let posting = async {
-        for (index, body) in writes.iter().enumerate() {
+    // Round 7: force the overlap. Another session holds one outage address's row, so the
+    // forget stops in the middle of its transaction (holding the rows before it) and waits;
+    // the recorder writes meanwhile; then the row is released.
+    let mut holder = app.db.pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM intel_addresses WHERE address_hash = $1 FOR UPDATE")
+        .bind(hash(&app, "outage-59@busy.example"))
+        .execute(&mut *holder)
+        .await
+        .unwrap();
+    let (rebounces, deliveries) = writes.split_at(20);
+    let driving = async {
+        // 1. The forget is waiting for the held row.
+        let started = std::time::Instant::now();
+        while app
+            .db
+            .count(
+                "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock' AND query LIKE '%fact_stats%'",
+            )
+            .await
+            == 0
+        {
+            assert!(started.elapsed() < std::time::Duration::from_secs(3), "the forget never waited");
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        // 2. While it waits, deliveries are recorded (they touch no row it holds).
+        for (index, body) in deliveries.iter().enumerate() {
             let status = app
-                .post_webhook_unsettled(&format!("msg_busy_{index}"), body)
+                .post_webhook_unsettled(&format!("msg_busy_delivery_{index}"), body)
                 .await;
             assert!(status.is_success());
         }
+        app.settle().await;
+        let recorded_during = app.db.count("SELECT count(*) FROM intel_facts").await - facts_before;
+        // 3. New bounces for outage addresses, some of which wait for the forget's rows.
+        for (index, body) in rebounces.iter().enumerate() {
+            let status = app
+                .post_webhook_unsettled(&format!("msg_busy_rebounce_{index}"), body)
+                .await;
+            assert!(status.is_success());
+        }
+        // 4. Let the forget go on.
+        holder.rollback().await.unwrap();
+        recorded_during
     };
     let outage = reason("outage");
-    let (counts, ()) = tokio::join!(
+    let (counts, recorded_during) = tokio::join!(
         forget::forget_bounces(&app.db.pool, range, &outage, false, now),
-        posting
+        driving
     );
     let counts = counts.unwrap();
     app.settle().await;
+    assert_eq!(
+        recorded_during, 180,
+        "recorded while the forget held its rows"
+    );
 
     assert_eq!(app.recorder.as_ref().unwrap().dropped(), 0, "no event lost");
     assert_eq!(

@@ -342,9 +342,12 @@ async fn a_second_router_on_a_taken_port_claims_nothing() {
     .execute(&db.pool)
     .await
     .unwrap();
-    // The running router holds the port.
+    // The running router holds the port. The second start has a hash key and the database no
+    // `intel_*` table: had it touched the database before the port (the old order), it would
+    // have created them; claiming a job is a race it could lose, the schema is not.
     let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let mut env = Env::for_db(&db);
+    assert!(env.hash_key.is_some());
     env.bind = held.local_addr().unwrap().to_string();
 
     let started = Instant::now();
@@ -365,6 +368,14 @@ async fn a_second_router_on_a_taken_port_claims_nothing() {
         db.count("SELECT count(*) FROM delivery_jobs WHERE locked_by IS NOT NULL")
             .await,
         0
+    );
+    assert_eq!(
+        db.count(
+            "SELECT count(*) FROM information_schema.tables WHERE table_schema = current_schema() AND table_name LIKE 'intel%'"
+        )
+        .await,
+        0,
+        "the second start never reached the database"
     );
     drop(held);
     db.cleanup().await;
