@@ -53,8 +53,15 @@ pub async fn verify_or_record(pool: &PgPool, key: &[u8]) -> AppResult<KeyCheck> 
 }
 
 /// For operator commands: compares, and never records (a first value from an operator's
-/// session with a wrong key would switch the service's intelligence off).
+/// session with a wrong key would switch the service's intelligence off). Reads only: without
+/// the table (the schema step that adds it never ran) the value is `Missing`.
 pub async fn compare(pool: &PgPool, key: &[u8]) -> AppResult<KeyCheck> {
+    let table = sqlx::query_scalar::<_, bool>("SELECT to_regclass('intel_key_check') IS NOT NULL")
+        .fetch_one(pool)
+        .await?;
+    if !table {
+        return Ok(KeyCheck::Missing);
+    }
     let stored =
         sqlx::query_scalar::<_, String>("SELECT check_value FROM intel_key_check WHERE id = 1")
             .fetch_optional(pool)

@@ -234,10 +234,9 @@ async fn execute(command: Command, address: Option<NormalizedAddress>) -> Result
         .connect(&config.database_url)
         .await
         .map_err(|error| format!("cannot connect to the database: {error}"))?;
-    schema::apply_within(&pool, schema::SchemaLimits::default())
-        .await
-        .map_err(|error| format!("cannot prepare the intelligence schema: {error}"))?;
-    // With another key every digest would miss and the forget would "hold nothing".
+    // The key first, reading only: with another key every digest would miss and the forget
+    // would "hold nothing", and with another key, or none stored, nothing at all may change,
+    // the schema included.
     match keycheck::compare(&pool, &intel.hash_key)
         .await
         .map_err(|error| format!("cannot read the hash key's check value: {error}"))?
@@ -258,6 +257,9 @@ async fn execute(command: Command, address: Option<NormalizedAddress>) -> Result
             );
         }
     }
+    schema::apply_within(&pool, schema::SchemaLimits::default())
+        .await
+        .map_err(|error| format!("cannot prepare the intelligence schema: {error}"))?;
     let now = OffsetDateTime::now_utc();
 
     let result = match command {

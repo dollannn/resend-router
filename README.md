@@ -149,6 +149,26 @@ On first start with intelligence on, facts are backfilled once from the existing
 
 **No address is stored or logged in clear.** Addresses are normalised (trimmed, display name removed, lowercased, domain IDNA-encoded) and stored as hex HMAC-SHA256 under `INTEL_HASH_KEY`. Domains are stored in clear. Text taken from an address that does not parse is never logged, stored or returned.
 
+### The hash key
+
+`INTEL_HASH_KEY` is the only way from an address to its records: every address is stored as an HMAC under it. **The key lives only in the service's variables. Losing it loses every learned address** (the rows remain, matching nothing, until they age out), and nothing in the database can bring it back. Keep a copy where the service's other secrets are kept.
+
+The first start with intelligence on records a check value of whatever key is set then (`intel_key_check`). A later start with another key logs, once:
+
+```text
+ERROR ... INTEL_HASH_KEY is not the key the stored intelligence data was made with (its check value differs); intelligence is off, routing is unaffected
+```
+
+and runs with intelligence off (`/v1/check` and `/v1/health/sending` answer 404); operator commands refuse with exit code 1 and change nothing, not even the schema. So a key that was mistyped at the first start and corrected later leaves intelligence off: the stored check value is the mistyped key's.
+
+The one way to reset it is to delete the check value, after which the next start records the key set then:
+
+```sql
+DELETE FROM intel_key_check;
+```
+
+Do that only when the key that made the stored data is gone for good. Everything hashed under the old key stays unreadable for ever: no check, no forget can match it. Either forget what cannot be matched (`forget-bounces` over the time the old key was in use, while its facts are still kept, 35 days), or accept that it ages out (facts after 35 days, addresses after 395 days without an event).
+
 ### Lists and learning
 
 - `src/intel/data/disposable_domains.txt` is a snapshot of the public [disposable-email-domains](https://github.com/disposable-email-domains/disposable-email-domains) list (CC0; source, commit and date are in its header). `src/intel/data/disposable_domains_local.txt` adds our own (`ruutukf.com`, `gotypes.com`).

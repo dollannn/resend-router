@@ -392,3 +392,69 @@ async fn standard_input_must_hold_exactly_one_short_address() {
         assert!(!output.contains("not an address"), "{output}");
     }
 }
+
+/// Round 7, item 6: an operator command compares the key before anything else: with another
+/// key, or none stored, it changes nothing at all, the schema included.
+#[tokio::test]
+async fn an_operator_command_changes_no_schema_without_the_right_key() {
+    let forget_bounces = [
+        "forget-bounces",
+        "--from",
+        "2026-11-28T10:00:00Z",
+        "--to",
+        "2026-11-28T14:00:00Z",
+        "--reason",
+        "outage",
+    ];
+    let intel_tables = |db: &TestDb| {
+        let pool = db.pool.clone();
+        async move {
+            sqlx::query_scalar::<_, String>(
+                "SELECT table_name::text FROM information_schema.tables WHERE table_schema = current_schema() AND table_name LIKE 'intel%' ORDER BY 1",
+            )
+            .fetch_all(&pool)
+            .await
+            .unwrap()
+        }
+    };
+
+    // No intelligence tables at all: none stored, and none created.
+    let db = TestDb::new().await;
+    let env = Env::for_db(&db);
+    let (code, output) = env.run(&forget_bounces, "");
+    assert_eq!(code, Some(1), "{output}");
+    assert!(
+        output.contains("no check value of INTEL_HASH_KEY is stored yet"),
+        "{output}"
+    );
+    assert!(
+        intel_tables(&db).await.is_empty(),
+        "{:?}",
+        intel_tables(&db).await
+    );
+    db.cleanup().await;
+
+    // A database whose last step is not recorded yet, with another key: the step is not
+    // applied (nor recorded), and nothing else changes.
+    let db = TestDb::new().await.with_intel_schema().await;
+    resend_router::intel::keycheck::verify_or_record(&db.pool, common::HASH_KEY)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM intel_schema_version WHERE version = 3")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let mut env = Env::for_db(&db);
+    env.hash_key = Some(OTHER_KEY.to_string());
+    let (code, output) = env.run(&forget_bounces, "");
+    assert_eq!(code, Some(1), "{output}");
+    assert!(output.contains("not the key"), "{output}");
+    assert_eq!(
+        db.count("SELECT max(version)::bigint FROM intel_schema_version")
+            .await,
+        2,
+        "no step applied"
+    );
+    assert_eq!(db.count("SELECT count(*) FROM intel_audit").await, 0);
+    db.cleanup().await;
+}
