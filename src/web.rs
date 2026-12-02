@@ -46,6 +46,17 @@ impl IntelState {
         std::mem::take(&mut *routed_before)
     }
 
+    /// Takes the count of webhooks routed while intelligence was not on, when the router stops
+    /// trying to turn it on (shutdown, a different key). Counting goes on from zero.
+    pub fn take_routed_before(&self) -> u64 {
+        std::mem::take(
+            &mut *self
+                .routed_before
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        )
+    }
+
     /// Hands a webhook to the recorder if intelligence came on meanwhile, else counts it.
     fn record_or_count(&self, headers: &HeaderMap, body: &Bytes) {
         let mut routed_before = self

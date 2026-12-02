@@ -180,10 +180,10 @@ async fn retry_intel(
     for attempt in 2_u32.. {
         tokio::select! {
             _ = tokio::time::sleep(delay) => {}
-            _ = shutdown.changed() => return,
+            _ = shutdown.changed() => break,
         }
         if *shutdown.borrow() {
-            return;
+            break;
         }
         match prepare_intel(&config, &pool).await {
             Prepared::Ready(intel) => {
@@ -198,7 +198,16 @@ async fn retry_intel(
                 let _ = recorder.await;
                 return;
             }
-            Prepared::Final => return,
+            Prepared::Final => {
+                // Once: intelligence stays off, and these webhooks have no fact.
+                let routed_before = slot.take_routed_before();
+                tracing::warn!(
+                    attempt,
+                    routed_before,
+                    "email intelligence will not start; {routed_before} webhooks routed before intelligence was ready"
+                );
+                return;
+            }
             Prepared::Retry(problem) => {
                 delay = (delay * 2).min(INTEL_RETRY_MAX_DELAY);
                 tracing::warn!(
@@ -210,6 +219,12 @@ async fn retry_intel(
             }
         }
     }
+    // Shutdown came first. Once, so the gap in the recorded facts is visible.
+    let routed_before = slot.take_routed_before();
+    tracing::warn!(
+        routed_before,
+        "shutting down before email intelligence started; {routed_before} webhooks routed before intelligence was ready"
+    );
 }
 
 /// Starts the recorder and fills the slot. Returns the recorder's handle and the number of

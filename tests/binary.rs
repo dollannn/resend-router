@@ -168,6 +168,15 @@ impl Server {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
+
+    /// Sends SIGTERM, as a deploy does; the router then shuts down gracefully.
+    fn terminate(&self) {
+        let status = Command::new("kill")
+            .args(["-TERM", &self.child.id().to_string()])
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
 }
 
 async fn get(url: &str) -> u16 {
@@ -548,6 +557,30 @@ async fn post_unmatched_webhook(bind: &str, svix_id: &str) -> u16 {
         .unwrap_or(0)
 }
 
+/// An environment whose database refuses the intelligence pool's connections while `blocked`
+/// is true (routing's own connections pass).
+async fn env_with_blocked_intel(
+    db: &TestDb,
+) -> (Env, std::sync::Arc<std::sync::atomic::AtomicBool>) {
+    let base = url::Url::parse(&std::env::var("TEST_DATABASE_URL").unwrap()).unwrap();
+    let target = (
+        base.host_str().unwrap().to_string(),
+        base.port().unwrap_or(5432),
+    );
+    let blocked = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let proxy_port = spawn_intel_blocking_proxy(target, std::sync::Arc::clone(&blocked)).await;
+    let mut proxied = base.clone();
+    proxied.set_host(Some("127.0.0.1")).unwrap();
+    proxied.set_port(Some(proxy_port)).unwrap();
+    proxied
+        .query_pairs_mut()
+        .append_pair("sslmode", "disable")
+        .append_pair("options[search_path]", &db.schema);
+    let mut env = Env::for_db(db);
+    env.database_url = proxied.to_string();
+    (env, blocked)
+}
+
 async fn get_with_token(url: &str) -> u16 {
     reqwest::Client::new()
         .get(url)
@@ -565,22 +598,7 @@ async fn get_with_token(url: &str) -> u16 {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn intelligence_comes_on_when_its_database_comes_back() {
     let db = TestDb::new().await;
-    let base = url::Url::parse(&std::env::var("TEST_DATABASE_URL").unwrap()).unwrap();
-    let target = (
-        base.host_str().unwrap().to_string(),
-        base.port().unwrap_or(5432),
-    );
-    let blocked = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
-    let proxy_port = spawn_intel_blocking_proxy(target, std::sync::Arc::clone(&blocked)).await;
-    let mut proxied = base.clone();
-    proxied.set_host(Some("127.0.0.1")).unwrap();
-    proxied.set_port(Some(proxy_port)).unwrap();
-    proxied
-        .query_pairs_mut()
-        .append_pair("sslmode", "disable")
-        .append_pair("options[search_path]", &db.schema);
-    let mut env = Env::for_db(&db);
-    env.database_url = proxied.to_string();
+    let (env, blocked) = env_with_blocked_intel(&db).await;
 
     let mut server = Server::start(&env);
     assert!(
@@ -659,5 +677,83 @@ async fn intelligence_comes_on_when_its_database_comes_back() {
     assert_eq!(db.count("SELECT count(*) FROM intel_facts").await, 1);
 
     server.stop();
+    db.cleanup().await;
+}
+
+/// Fix round: when intelligence never comes on, the count is still said once, at the exit:
+/// at shutdown while it is retrying, and when a retry finds a different key (final).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_count_is_logged_when_intelligence_never_comes_on() {
+    let db = TestDb::new().await.with_intel_schema().await;
+    resend_router::intel::keycheck::verify_or_record(&db.pool, common::HASH_KEY)
+        .await
+        .unwrap();
+    let (mut env, blocked) = env_with_blocked_intel(&db).await;
+    env.hash_key = Some(OTHER_KEY.to_string());
+    let suffix = "webhooks routed before intelligence was ready";
+
+    // Shutdown while it is still retrying.
+    let mut server = Server::start(&env);
+    assert!(
+        server.wait_for(
+            "email intelligence could not start; routing is unaffected, retrying",
+            Duration::from_secs(30)
+        ),
+        "{}",
+        server.log()
+    );
+    for svix_id in ["msg_shutdown_1", "msg_shutdown_2"] {
+        assert_eq!(post_unmatched_webhook(&env.bind, svix_id).await, 204);
+    }
+    server.terminate();
+    assert!(
+        server.wait_for(
+            &format!("shutting down before email intelligence started; 2 {suffix}"),
+            Duration::from_secs(10)
+        ),
+        "{}",
+        server.log()
+    );
+    assert_eq!(server.log().matches(suffix).count(), 1, "said once");
+    server.stop();
+
+    // A retry that reaches the database finds the other key: final, and said once.
+    let mut server = Server::start(&env);
+    assert!(
+        server.wait_for(
+            "email intelligence could not start; routing is unaffected, retrying",
+            Duration::from_secs(30)
+        ),
+        "{}",
+        server.log()
+    );
+    for svix_id in ["msg_mismatch_1", "msg_mismatch_2", "msg_mismatch_3"] {
+        assert_eq!(post_unmatched_webhook(&env.bind, svix_id).await, 204);
+    }
+    blocked.store(false, std::sync::atomic::Ordering::SeqCst);
+    assert!(
+        server.wait_for(
+            &format!("email intelligence will not start; 3 {suffix}"),
+            Duration::from_secs(30)
+        ),
+        "{}",
+        server.log()
+    );
+    assert!(
+        server.log().contains("INTEL_HASH_KEY is not the key"),
+        "{}",
+        server.log()
+    );
+    assert!(!server.log().contains(OTHER_KEY));
+    // It is not retried after that, and says nothing more at shutdown.
+    server.terminate();
+    assert!(server.wait_for("shutdown signal received", Duration::from_secs(10)));
+    assert!(!server.wait_for(
+        "shutting down before email intelligence started",
+        Duration::from_secs(1)
+    ));
+    assert_eq!(server.log().matches(suffix).count(), 1, "said once");
+    server.stop();
+
     db.cleanup().await;
 }
