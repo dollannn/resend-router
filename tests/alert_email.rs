@@ -617,6 +617,22 @@ async fn a_failing_webhook_and_a_failing_mail_do_not_hold_each_other_back() {
     app.cleanup().await;
 }
 
+/// A webhook body for a mail from `from` to `to`, carrying the alert-mail tag.
+fn tagged(event_type: &str, from: &str, to: &str, bounce: Option<&str>) -> Vec<u8> {
+    let mut body: Value =
+        serde_json::from_slice(&common::event_body(event_type, from, to, bounce)).unwrap();
+    body["data"]["tags"] = serde_json::json!({ "resend_router": "sending_health_alert" });
+    serde_json::to_vec(&body).unwrap()
+}
+
+async fn facts_from(app: &TestApp, signal: &str) -> i64 {
+    app.db
+        .count(&format!(
+            "SELECT count(*) FROM intel_facts WHERE sender_domain = 'alerts.example' AND signal = '{signal}'"
+        ))
+        .await
+}
+
 #[tokio::test]
 async fn the_alert_mail_own_events_leave_no_fact_and_raise_no_alert() {
     let resend = MockResend::start(&[]).await;
@@ -624,20 +640,14 @@ async fn the_alert_mail_own_events_leave_no_fact_and_raise_no_alert() {
     let intel = app.intel.clone().unwrap();
     let client = client(Duration::from_secs(5));
 
-    // The alert mail's events come back through the webhook, tagged, from the From domain:
-    // 25 sends and 5 hard bounces would be far above the thresholds.
-    let tagged = |event_type: &str, bounce: Option<&str>| {
-        let mut body: Value =
-            serde_json::from_slice(&common::event_body(event_type, FROM, OPERATOR, bounce))
-                .unwrap();
-        body["data"]["tags"] = serde_json::json!({ "resend_router": "sending_health_alert" });
-        serde_json::to_vec(&body).unwrap()
-    };
+    // The alert mail's events come back through the webhook, tagged, from the configured From
+    // to the configured recipients: 25 sends and 5 hard bounces would be far above the
+    // thresholds.
     for index in 0..25 {
         let status = app
             .post_webhook(
                 &format!("msg_alert_sent_{index}"),
-                &tagged("email.sent", None),
+                &tagged("email.sent", FROM, OPERATOR, None),
             )
             .await;
         assert!(status.is_success());
@@ -645,7 +655,7 @@ async fn the_alert_mail_own_events_leave_no_fact_and_raise_no_alert() {
     for index in 0..5 {
         app.post_webhook(
             &format!("msg_alert_bounce_{index}"),
-            &tagged("email.bounced", Some("Permanent")),
+            &tagged("email.bounced", FROM, SECOND_OPERATOR, Some("Permanent")),
         )
         .await;
     }
@@ -660,11 +670,6 @@ async fn the_alert_mail_own_events_leave_no_fact_and_raise_no_alert() {
         app.db.count("SELECT count(*) FROM intel_addresses").await,
         0
     );
-
-    // The same events without the tag are other mail and are recorded.
-    app.send_event("email.sent", FROM, OPERATOR, None).await;
-    assert_eq!(app.db.count("SELECT count(*) FROM intel_facts").await, 1);
-
     assert_eq!(
         check(&intel, &client).await,
         0,
@@ -673,5 +678,62 @@ async fn the_alert_mail_own_events_leave_no_fact_and_raise_no_alert() {
     assert_eq!(resend.requests().len(), 0);
 
     resend.stop();
+    app.cleanup().await;
+}
+
+/// The tag alone proves nothing: a tagged bounce from another address, from the configured
+/// From to an address outside the list, or with alert email off, is an ordinary event.
+#[tokio::test]
+async fn a_tagged_event_that_is_not_the_alert_mail_is_counted() {
+    let resend = MockResend::start(&[]).await;
+    let app = app_with(config_with_email(&resend.url)).await;
+
+    // Another sender on the same domain, tagged.
+    app.post_webhook(
+        "msg_tagged_other_sender",
+        &tagged(
+            "email.bounced",
+            "News <news@alerts.example>",
+            OPERATOR,
+            Some("Permanent"),
+        ),
+    )
+    .await;
+    assert_eq!(facts_from(&app, "hard_bounce").await, 1);
+
+    // The configured From, tagged, to an address that is not in ALERT_EMAIL_TO.
+    app.post_webhook(
+        "msg_tagged_outside_list",
+        &tagged(
+            "email.bounced",
+            FROM,
+            "made-up-customer@customer.example",
+            Some("Permanent"),
+        ),
+    )
+    .await;
+    assert_eq!(facts_from(&app, "hard_bounce").await, 2);
+    assert_eq!(
+        app.db
+            .count("SELECT count(*) FROM intel_addresses WHERE domain = 'customer.example'")
+            .await,
+        1,
+        "and learned from"
+    );
+
+    // The same untagged mail is ordinary too.
+    app.send_event("email.sent", FROM, OPERATOR, None).await;
+    assert_eq!(facts_from(&app, "sent").await, 1);
+    resend.stop();
+    app.cleanup().await;
+
+    // Alert email off: even the exact alert-mail shape is counted.
+    let app = app_with(intel_config()).await;
+    app.post_webhook(
+        "msg_tagged_feature_off",
+        &tagged("email.bounced", FROM, OPERATOR, Some("Permanent")),
+    )
+    .await;
+    assert_eq!(facts_from(&app, "hard_bounce").await, 1);
     app.cleanup().await;
 }

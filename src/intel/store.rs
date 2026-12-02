@@ -39,8 +39,8 @@ pub enum RecordOutcome {
     Duplicate,
     /// Opens, clicks, inbound mail and the like leave no fact.
     NoSignal,
-    /// The router's own alert mail leaves no fact either, so its bounce or complaint cannot
-    /// count against its sender domain and raise another alert.
+    /// The router's own alert mail (`crate::alert_mail`) leaves no fact either, so its bounce
+    /// or complaint cannot count against its sender domain and raise another alert.
     AlertMail,
 }
 

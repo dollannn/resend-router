@@ -25,10 +25,9 @@ pub const ALERT_WINDOW_DAYS: i64 = 7;
 pub const ALERT_DESTINATION: &str = "sending-health-alert";
 /// An unconfirmed alert POST or alert mail is tried again after this long.
 const ALERT_RETRY_AFTER_MINUTES: i64 = 4;
-/// Resend tag (name, value) on the router's own alert mails. Their events come back through
-/// the webhook like any other mail's; the recorder leaves no fact for an event that carries
-/// it, so an alert mail that bounces cannot raise another alert.
-pub const ALERT_EMAIL_TAG: (&str, &str) = ("resend_router", "sending_health_alert");
+/// The tag on the router's own alert mails; see [`crate::alert_mail`] for how their events are
+/// told apart (the tag alone is not enough).
+pub use crate::alert_mail::ALERT_EMAIL_TAG;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize)]
 pub struct WindowStats {

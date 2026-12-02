@@ -1,7 +1,7 @@
 //! One-time backfill of facts from the `webhook_events` rows that already exist. Facts are
 //! deduplicated on `svix-id`, so running it twice, or next to live recording, is harmless.
 
-use super::{Intel, event::parse_event, store};
+use super::{Intel, event::parse_event_with, store};
 use crate::error::AppResult;
 use sqlx::FromRow;
 use time::OffsetDateTime;
@@ -91,7 +91,7 @@ pub async fn backfill_once(
 
         for row in &rows {
             events_scanned += 1;
-            match parse_event(&row.raw_body) {
+            match parse_event_with(&row.raw_body, intel.alert_email.as_ref()) {
                 Ok(event) => {
                     let outcome = store::record_event(
                         &intel.pool,

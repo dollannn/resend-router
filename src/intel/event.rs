@@ -6,12 +6,13 @@
 //! `email.bounced`, `data.bounce.type` / `data.bounce.subType`. Bounce types are `Permanent`
 //! (hard), `Transient` (soft) and `Undetermined`
 //! (https://resend.com/docs/dashboard/emails/email-bounces); the webhook page also names
-//! `Temporary`. `data.tags` is an object of tag names to values in those examples; the array
-//! of `{name, value}` the send API takes is read too.
+//! `Temporary`. Whether an event is the router's own alert mail is decided by
+//! [`crate::alert_mail::is_own_alert_mail`], never by the tag alone.
 
 use crate::{
+    alert_mail::is_own_alert_mail,
+    config::AlertEmailConfig,
     error::{AppError, AppResult},
-    intel::health::ALERT_EMAIL_TAG,
     resend::extract_email_domain,
 };
 use serde_json::Value;
@@ -27,7 +28,8 @@ pub struct IntelEvent {
     pub recipients: Vec<String>,
     pub bounce_type: Option<String>,
     pub bounce_subtype: Option<String>,
-    /// The router's own sending-health alert mail (it carries [`ALERT_EMAIL_TAG`]).
+    /// The router's own sending-health alert mail ([`is_own_alert_mail`]). Always false from
+    /// [`parse_event`], which knows no configuration.
     pub alert_mail: bool,
 }
 
@@ -148,7 +150,17 @@ pub fn warn_unknown_bounce_type(event: &IntelEvent) {
     );
 }
 
+/// Parses an event without the alert-email configuration: `alert_mail` is false.
 pub fn parse_event(body: &[u8]) -> AppResult<IntelEvent> {
+    parse_event_with(body, None)
+}
+
+/// Parses an event; `alert_mail` is set only for the router's own alert mail as configured by
+/// `alert_email`.
+pub fn parse_event_with(
+    body: &[u8],
+    alert_email: Option<&AlertEmailConfig>,
+) -> AppResult<IntelEvent> {
     let value = serde_json::from_slice::<Value>(body)
         .map_err(|_| AppError::bad_request("webhook payload is not valid json"))?;
     let data = value.get("data").unwrap_or(&Value::Null);
@@ -178,22 +190,8 @@ pub fn parse_event(body: &[u8]) -> AppResult<IntelEvent> {
         recipients,
         bounce_type: string_field(bounce, "type"),
         bounce_subtype: string_field(bounce, "subType").or_else(|| string_field(bounce, "subtype")),
-        alert_mail: carries_alert_tag(data),
+        alert_mail: is_own_alert_mail(alert_email, &value),
     })
-}
-
-/// `data.tags` holds [`ALERT_EMAIL_TAG`], as an object (`{"name": "value"}`, the webhook's
-/// shape) or as an array of `{"name", "value"}` (the send API's).
-fn carries_alert_tag(data: &Value) -> bool {
-    let (name, value) = ALERT_EMAIL_TAG;
-    match data.get("tags") {
-        Some(Value::Object(tags)) => tags.get(name).and_then(Value::as_str) == Some(value),
-        Some(Value::Array(tags)) => tags.iter().any(|tag| {
-            tag.get("name").and_then(Value::as_str) == Some(name)
-                && tag.get("value").and_then(Value::as_str) == Some(value)
-        }),
-        _ => false,
-    }
 }
 
 fn string_field(value: &Value, key: &str) -> Option<String> {
@@ -207,7 +205,7 @@ fn string_field(value: &Value, key: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{BounceClass, Signal, classify_bounce, parse_event};
+    use super::{BounceClass, Signal, classify_bounce, parse_event, parse_event_with};
 
     // The example payload from https://resend.com/docs/webhooks/emails/bounced (2026-11-29).
     const DOCS_BOUNCE: &[u8] = br#"{
@@ -307,29 +305,32 @@ mod tests {
     }
 
     #[test]
-    fn recognises_the_router_alert_mail_tag_in_both_shapes() {
-        assert!(!parse_event(DOCS_BOUNCE).unwrap().alert_mail);
-        for tags in [
-            r#"{"resend_router":"sending_health_alert"}"#,
-            r#"{"category":"x","resend_router":"sending_health_alert"}"#,
-            r#"[{"name":"resend_router","value":"sending_health_alert"}]"#,
-        ] {
-            let body = format!(
-                r#"{{"type":"email.bounced","data":{{"from":"a@stable.se","to":["b@example.com"],"tags":{tags}}}}}"#
-            );
-            assert!(parse_event(body.as_bytes()).unwrap().alert_mail, "{tags}");
-        }
-        for tags in [
-            r#"{"resend_router":"other"}"#,
-            r#"[{"name":"resend_router","value":"other"}]"#,
-            r#"[{"name":"category","value":"sending_health_alert"}]"#,
-            r#""resend_router""#,
-        ] {
-            let body = format!(
-                r#"{{"type":"email.bounced","data":{{"from":"a@stable.se","to":["b@example.com"],"tags":{tags}}}}}"#
-            );
-            assert!(!parse_event(body.as_bytes()).unwrap().alert_mail, "{tags}");
-        }
+    fn only_the_configured_alert_mail_is_marked() {
+        let config = crate::config::AlertEmailConfig {
+            to: vec!["ops@stable.se".to_string()],
+            from: "Alerts <alerts@stable.se>".to_string(),
+            api_key: "re_made_up_0123456789".to_string(),
+            api_url: "http://127.0.0.1:9/emails".to_string(),
+        };
+        let tagged = |from: &str| {
+            format!(
+                r#"{{"type":"email.bounced","data":{{"from":"{from}","to":["ops@stable.se"],"tags":{{"resend_router":"sending_health_alert"}},"bounce":{{"type":"Permanent"}}}}}}"#
+            )
+        };
+        let own = tagged("alerts@stable.se");
+        assert!(
+            parse_event_with(own.as_bytes(), Some(&config))
+                .unwrap()
+                .alert_mail
+        );
+        assert!(
+            !parse_event(own.as_bytes()).unwrap().alert_mail,
+            "no config"
+        );
+        let other = tagged("news@stable.se");
+        let other = parse_event_with(other.as_bytes(), Some(&config)).unwrap();
+        assert!(!other.alert_mail, "the tag alone");
+        assert_eq!(other.signal(), Some(Signal::HardBounce));
     }
 
     #[test]

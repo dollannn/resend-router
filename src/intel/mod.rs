@@ -87,7 +87,7 @@ impl Intel {
     /// lost (a database error, a lock or statement timeout, or the time limit), so the recorder
     /// counts it; true when it was recorded or there was nothing to record.
     pub async fn record(&self, svix_id: &str, body: &[u8], received_at: OffsetDateTime) -> bool {
-        let event = match event::parse_event(body) {
+        let event = match event::parse_event_with(body, self.alert_email.as_ref()) {
             Ok(event) => event,
             Err(error) => {
                 tracing::warn!(%error, "cannot record email intelligence facts");
