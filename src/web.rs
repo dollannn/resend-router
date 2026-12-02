@@ -13,12 +13,53 @@ use axum::{
     http::{HeaderMap, StatusCode},
     routing::{get, post},
 };
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use tower_http::{timeout::TimeoutLayer, trace::TraceLayer};
+
+/// Shared between the server, the maintenance task and the start of intelligence (`main`).
+pub type IntelSlot = Arc<IntelState>;
 
 /// Email intelligence and the queue to its recording task, set once when intelligence comes
 /// on: at start, or later when a failed start step succeeds on retry (see `main`).
-pub type IntelSlot = Arc<OnceLock<(Arc<Intel>, Recorder)>>;
+#[derive(Default)]
+pub struct IntelState {
+    on: OnceLock<(Arc<Intel>, Recorder)>,
+    /// Webhooks answered while intelligence was configured but not on, so left unrecorded.
+    /// Counted and taken under this lock, and `on` is set under it, so each webhook is either
+    /// recorded or counted.
+    routed_before: Mutex<u64>,
+}
+
+impl IntelState {
+    pub fn get(&self) -> Option<&(Arc<Intel>, Recorder)> {
+        self.on.get()
+    }
+
+    /// Turns intelligence on. Returns how many webhooks were routed before it was, and so
+    /// have no fact.
+    pub fn turn_on(&self, intel: Arc<Intel>, recorder: Recorder) -> u64 {
+        let mut routed_before = self
+            .routed_before
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let _ = self.on.set((intel, recorder));
+        std::mem::take(&mut *routed_before)
+    }
+
+    /// Hands a webhook to the recorder if intelligence came on meanwhile, else counts it.
+    fn record_or_count(&self, headers: &HeaderMap, body: &Bytes) {
+        let mut routed_before = self
+            .routed_before
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        match self.on.get() {
+            Some((_, recorder)) => {
+                recorder.submit(headers, body);
+            }
+            None => *routed_before += 1,
+        }
+    }
+}
 
 #[derive(Clone)]
 pub struct AppState {
@@ -41,8 +82,8 @@ impl AppState {
     }
 
     pub fn with_intel(self, intel: Option<(Arc<Intel>, Recorder)>) -> Self {
-        if let Some(intel) = intel {
-            let _ = self.intel_slot.set(intel);
+        if let Some((intel, recorder)) = intel {
+            self.intel_slot.turn_on(intel, recorder);
         }
         self
     }
@@ -59,6 +100,18 @@ impl AppState {
 
     pub fn recorder(&self) -> Option<&Recorder> {
         self.intel_slot.get().map(|(_, recorder)| recorder)
+    }
+
+    /// Hands an answered webhook to the recording queue without waiting. While intelligence
+    /// is configured but not on yet (its start steps are retrying), counts it instead; `main`
+    /// logs the count when intelligence comes on, so the gap in the facts is visible. Nothing
+    /// is kept for later.
+    fn record(&self, headers: &HeaderMap, body: &Bytes) {
+        if let Some(recorder) = self.recorder() {
+            recorder.submit(headers, body);
+        } else if self.config.intel.is_some() {
+            self.intel_slot.record_or_count(headers, body);
+        }
     }
 }
 
@@ -105,9 +158,7 @@ async fn resend_webhook(
     // Route first, exactly as without intelligence. Then hand the event to the recording
     // queue without waiting: recording never delays or fails the answer.
     let status = route_webhook(&state, &headers, &body).await?;
-    if let Some(recorder) = state.recorder() {
-        recorder.submit(&headers, &body);
-    }
+    state.record(&headers, &body);
 
     Ok(status)
 }

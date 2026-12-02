@@ -6,7 +6,10 @@ mod common;
 use common::{StubAnswer, StubDns, TestDb, healthy_records};
 use resend_router::intel::{
     dns::MailDns,
-    lookup::{BACKGROUND_LOOKUP_LIMIT, Lookups, Waited},
+    lookup::{
+        BACKGROUND_LOOKUP_LIMIT, Lookups, MAINTENANCE_CLIENT, MAX_LOOKUPS_PENDING,
+        MAX_MAINTENANCE_LOOKUPS_PENDING, Waited,
+    },
 };
 use std::{
     sync::Arc,
@@ -309,6 +312,61 @@ async fn the_pending_ceiling_answers_busy_at_once() {
     let (waited, elapsed) = start("client-c", "c-0.example".to_string()).await;
     assert!(matches!(waited, Waited::Full), "{waited:?}");
     assert!(elapsed < Duration::from_millis(100), "at once: {elapsed:?}");
+
+    db.cleanup().await;
+}
+
+/// Round 8: the maintenance task's lookups have a ceiling of their own. Products filling the
+/// 256 entries cannot refuse it, and its entries take none of theirs.
+#[tokio::test]
+async fn the_maintenance_task_has_a_pending_ceiling_of_its_own() {
+    let db = TestDb::new().await.with_intel_schema().await;
+    let stub = StubDns::new();
+    let dns = stub.clone() as Arc<dyn MailDns>;
+    let lookups = Arc::new(Lookups::default());
+    let start = |client: &'static str, domain: String| {
+        stub.set(&domain, StubAnswer::Hang);
+        let (lookups, dns, pool) = (Arc::clone(&lookups), Arc::clone(&dns), db.pool.clone());
+        async move {
+            let started = Instant::now();
+            let waited = lookups
+                .lookup(client, dns, pool, &domain, Duration::ZERO)
+                .await;
+            (waited, started.elapsed())
+        }
+    };
+
+    // Maintenance first: its entries leave the products' 256 whole.
+    for index in 0..3 {
+        let (waited, _) = start(MAINTENANCE_CLIENT, format!("m-{index}.example")).await;
+        assert!(!matches!(waited, Waited::Full), "m {index}");
+    }
+    for (client, prefix) in [("client-a", "a"), ("client-b", "b")] {
+        for index in 0..MAX_LOOKUPS_PENDING / 2 {
+            let (waited, _) = start(client, format!("{prefix}-{index}.example")).await;
+            assert!(!matches!(waited, Waited::Full), "{client} {index}");
+        }
+    }
+    assert_eq!(lookups.pending(), MAX_LOOKUPS_PENDING + 3);
+    assert_eq!(lookups.pending_for(MAINTENANCE_CLIENT), 3);
+
+    // The products' ceiling is reached: another product is refused, maintenance is not.
+    let (waited, elapsed) = start("client-c", "c-0.example".to_string()).await;
+    assert!(matches!(waited, Waited::Full), "{waited:?}");
+    assert!(elapsed < Duration::from_millis(100), "at once: {elapsed:?}");
+    for index in 3..MAX_MAINTENANCE_LOOKUPS_PENDING {
+        let (waited, _) = start(MAINTENANCE_CLIENT, format!("m-{index}.example")).await;
+        assert!(!matches!(waited, Waited::Full), "m {index}");
+    }
+
+    // Its own ceiling bounds it.
+    let (waited, elapsed) = start(MAINTENANCE_CLIENT, "m-last.example".to_string()).await;
+    assert!(matches!(waited, Waited::Full), "{waited:?}");
+    assert!(elapsed < Duration::from_millis(100), "at once: {elapsed:?}");
+    assert_eq!(
+        lookups.pending(),
+        MAX_LOOKUPS_PENDING + MAX_MAINTENANCE_LOOKUPS_PENDING
+    );
 
     db.cleanup().await;
 }

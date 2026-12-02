@@ -153,7 +153,8 @@ async fn start_intel(
         ));
 
     match prepare_intel(config, &pool).await {
-        Prepared::Ready(intel) => Ok(Some(turn_on(slot, intel, shutdown))),
+        // Before the server serves, so no webhook was routed without it.
+        Prepared::Ready(intel) => Ok(Some(turn_on(slot, intel, shutdown).0)),
         Prepared::Final => Ok(None),
         Prepared::Retry(problem) => {
             tracing::warn!(
@@ -186,9 +187,15 @@ async fn retry_intel(
         }
         match prepare_intel(&config, &pool).await {
             Prepared::Ready(intel) => {
-                tracing::info!(attempt, "email intelligence started after retrying");
+                let (recorder, routed_before) = turn_on(&slot, intel, shutdown);
+                // Once, so the gap in the recorded facts is visible. No replay.
+                tracing::info!(
+                    attempt,
+                    routed_before,
+                    "email intelligence started after retrying; {routed_before} webhooks routed before intelligence was ready"
+                );
                 // This task now waits for the recorder, so shutdown drains it.
-                let _ = turn_on(&slot, intel, shutdown).await;
+                let _ = recorder.await;
                 return;
             }
             Prepared::Final => return,
@@ -205,17 +212,18 @@ async fn retry_intel(
     }
 }
 
-/// Starts the recorder and fills the slot. Returns the recorder's handle.
+/// Starts the recorder and fills the slot. Returns the recorder's handle and the number of
+/// webhooks routed before (with no fact).
 fn turn_on(
     slot: &IntelSlot,
     intel: Arc<Intel>,
     shutdown: watch::Receiver<bool>,
-) -> tokio::task::JoinHandle<()> {
+) -> (tokio::task::JoinHandle<()>, u64) {
     // The recording task stops once the server (which holds the only queue sender) is gone,
     // or recorder::DRAIN_TIME after shutdown starts.
     let (recorder, handle) = Recorder::spawn(Arc::clone(&intel), shutdown);
-    let _ = slot.set((intel, recorder));
-    handle
+    let routed_before = slot.turn_on(intel, recorder);
+    (handle, routed_before)
 }
 
 async fn prepare_intel(config: &Config, pool: &sqlx::PgPool) -> Prepared {

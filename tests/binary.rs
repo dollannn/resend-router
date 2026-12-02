@@ -523,6 +523,31 @@ async fn spawn_intel_blocking_proxy(
     port
 }
 
+/// Posts a signed, unmatched `email.delivered` webhook; returns the status.
+async fn post_unmatched_webhook(bind: &str, svix_id: &str) -> u16 {
+    let body = common::event_body(
+        "email.delivered",
+        "Other <hello@other.example>",
+        "someone@customer.example",
+        None,
+    );
+    let timestamp = time::OffsetDateTime::now_utc().unix_timestamp().to_string();
+    reqwest::Client::new()
+        .post(format!("http://{bind}/webhooks/resend"))
+        .header("content-type", "application/json")
+        .header("svix-id", svix_id)
+        .header("svix-timestamp", &timestamp)
+        .header(
+            "svix-signature",
+            common::svix_signature(svix_id, &timestamp, &body),
+        )
+        .body(body)
+        .send()
+        .await
+        .map(|response| response.status().as_u16())
+        .unwrap_or(0)
+}
+
 async fn get_with_token(url: &str) -> u16 {
     reqwest::Client::new()
         .get(url)
@@ -534,7 +559,8 @@ async fn get_with_token(url: &str) -> u16 {
 }
 
 /// Round 7, item 4: the database refuses the intelligence pool's first connections, then
-/// accepts. Routing serves throughout; intelligence comes on by itself and records. (Several
+/// accepts. Routing serves throughout; intelligence comes on by itself and records. Round 8:
+/// the webhooks routed before it came on are counted, said once in the log. (Several
 /// threads: `Server::wait_for` blocks its thread while the proxy must keep serving.)
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn intelligence_comes_on_when_its_database_comes_back() {
@@ -583,6 +609,15 @@ async fn intelligence_comes_on_when_its_database_comes_back() {
         server.log()
     );
 
+    // Routed while intelligence is not on: answered as usual, counted, not recorded.
+    for svix_id in ["msg_before_ready_1", "msg_before_ready_2"] {
+        assert_eq!(
+            post_unmatched_webhook(&env.bind, svix_id).await,
+            204,
+            "unmatched, so not routed"
+        );
+    }
+
     blocked.store(false, std::sync::atomic::Ordering::SeqCst);
     let started = Instant::now();
     loop {
@@ -598,39 +633,30 @@ async fn intelligence_comes_on_when_its_database_comes_back() {
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
     assert!(server.wait_for(
-        "email intelligence started after retrying",
+        "email intelligence started after retrying; 2 webhooks routed before intelligence was ready",
         Duration::from_secs(1)
-    ));
-
-    // A fact arriving now is recorded.
-    let body = common::event_body(
-        "email.delivered",
-        "Other <hello@other.example>",
-        "someone@customer.example",
-        None,
+    ), "{}", server.log());
+    assert_eq!(
+        server
+            .log()
+            .matches("webhooks routed before intelligence was ready")
+            .count(),
+        1,
+        "said once"
     );
-    let timestamp = time::OffsetDateTime::now_utc().unix_timestamp().to_string();
-    let status = reqwest::Client::new()
-        .post(format!("http://{}/webhooks/resend", env.bind))
-        .header("content-type", "application/json")
-        .header("svix-id", "msg_after_retry")
-        .header("svix-timestamp", &timestamp)
-        .header(
-            "svix-signature",
-            common::svix_signature("msg_after_retry", &timestamp, &body),
-        )
-        .body(body)
-        .send()
-        .await
-        .unwrap()
-        .status()
-        .as_u16();
-    assert_eq!(status, 204, "unmatched, so not routed");
+
+    // A fact arriving now is recorded; the two before left none.
+    assert_eq!(
+        post_unmatched_webhook(&env.bind, "msg_after_retry").await,
+        204,
+        "unmatched, so not routed"
+    );
     let started = Instant::now();
     while db.count("SELECT count(*) FROM intel_facts").await == 0 {
         assert!(started.elapsed() < Duration::from_secs(5), "never recorded");
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+    assert_eq!(db.count("SELECT count(*) FROM intel_facts").await, 1);
 
     server.stop();
     db.cleanup().await;

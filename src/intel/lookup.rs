@@ -7,13 +7,18 @@
 //!   lookup), and a check that arrives after the result but before it is cached gets it too.
 //! - **A cap on running lookups.** At most [`MAX_LOOKUPS_IN_FLIGHT`] run at once. A lookup that
 //!   finds none free waits for one (a check waits only within its own DNS limit); at most
-//!   [`MAX_LOOKUPS_PENDING`] domains are running or waiting, beyond that a check answers at once.
+//!   [`MAX_LOOKUPS_PENDING`] domains are running or waiting for the products' checks, beyond
+//!   that a check answers at once.
 //! - **A share per client.** Every lookup belongs to the client that started it (the check's
 //!   client; the maintenance task is a client of its own, [`MAINTENANCE_CLIENT`]). A client may
 //!   hold at most half of the pending entries, always, so that half of the queue is there for
 //!   whoever comes next; and at most half of the slots while another client is waiting for one.
 //!   A client alone gets all the slots. So one client's burst of new domains cannot make every
 //!   other product's new domain `domain_unknown`.
+//! - **Maintenance apart.** The maintenance task's pending lookups do not count toward
+//!   [`MAX_LOOKUPS_PENDING`] and have a ceiling of their own,
+//!   [`MAX_MAINTENANCE_LOOKUPS_PENDING`]: products filling the queue cannot refuse it, and it
+//!   takes none of their entries.
 //! - **The answer first.** The result is handed to whoever waits before it is cached; the cache
 //!   write is best effort and never delays or changes an answer.
 //!
@@ -38,12 +43,17 @@ use tokio::{
 
 /// At most this many lookups run at once.
 pub const MAX_LOOKUPS_IN_FLIGHT: usize = 32;
-/// At most this many domains have a lookup running or waiting for a slot. A check for
-/// another domain then answers at once with `domain_unknown` (logged as `dns: busy`).
+/// At most this many domains have a lookup started by a product's check running, waiting for
+/// a slot, or being cached. A check for another domain then answers at once with
+/// `domain_unknown` (logged as `dns: busy`). The maintenance task's lookups are not counted.
 pub const MAX_LOOKUPS_PENDING: usize = 256;
 /// The client name of the maintenance task's lookups. Configured client names cannot contain
 /// parentheses, so it is never a product's.
 pub const MAINTENANCE_CLIENT: &str = "(maintenance)";
+/// The maintenance task's own ceiling of pending lookups, apart from [`MAX_LOOKUPS_PENDING`]:
+/// a whole refresh run's lookups, so a run is never refused even if every lookup it started
+/// were still under way (it makes them one at a time).
+pub const MAX_MAINTENANCE_LOOKUPS_PENDING: usize = super::refresh::REFRESH_LOOKUPS_PER_RUN;
 /// A running lookup is abandoned after this long. The real resolver bounds itself sooner
 /// (`dns::LOOKUP_TIME_LIMIT`); this bounds any resolver.
 pub const BACKGROUND_LOOKUP_LIMIT: Duration = Duration::from_secs(10);
@@ -284,8 +294,9 @@ impl Lookups {
 
     /// Joins the lookup of `domain` already under way, or starts one for `client`, and waits
     /// for its result at most `wait`. A lookup still under way then goes on and caches its
-    /// result. A new lookup is refused (`Full`) when [`MAX_LOOKUPS_PENDING`] are pending, or
-    /// `client` already started half of them.
+    /// result. A new lookup is refused (`Full`) when the products' checks have
+    /// [`MAX_LOOKUPS_PENDING`] pending, or `client` already started half of them; for the
+    /// maintenance task, when it has [`MAX_MAINTENANCE_LOOKUPS_PENDING`] pending.
     pub async fn lookup(
         &self,
         client: &str,
@@ -300,11 +311,7 @@ impl Lookups {
             if let Some(lookup) = pending.get(domain) {
                 lookup.progress.clone()
             } else {
-                let mine = pending
-                    .values()
-                    .filter(|lookup| lookup.client == client)
-                    .count();
-                if pending.len() >= MAX_LOOKUPS_PENDING || mine >= MAX_LOOKUPS_PENDING / 2 {
+                if refuses(&pending, client) {
                     return Waited::Full;
                 }
                 let (sender, progress) = watch::channel(Progress::Waiting);
@@ -406,6 +413,29 @@ impl Lookups {
             }
         });
     }
+}
+
+/// Whether a new lookup for `client` would go over its ceiling. The products' checks share
+/// [`MAX_LOOKUPS_PENDING`], half of it at most each; the maintenance task has its own.
+fn refuses(pending: &HashMap<String, PendingLookup>, client: &str) -> bool {
+    if client == MAINTENANCE_CLIENT {
+        let mine = pending
+            .values()
+            .filter(|lookup| lookup.client == MAINTENANCE_CLIENT)
+            .count();
+        return mine >= MAX_MAINTENANCE_LOOKUPS_PENDING;
+    }
+    let (mut products, mut mine) = (0, 0);
+    for lookup in pending.values() {
+        if lookup.client == MAINTENANCE_CLIENT {
+            continue;
+        }
+        products += 1;
+        if lookup.client == client {
+            mine += 1;
+        }
+    }
+    products >= MAX_LOOKUPS_PENDING || mine >= MAX_LOOKUPS_PENDING / 2
 }
 
 /// Runs a lookup within `limit`.
