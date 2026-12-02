@@ -24,6 +24,7 @@ jobs:
         with:
           persist-credentials: false
       # EmbarkStudios/cargo-deny-action v2.1.5 (runs cargo-deny 0.22.2)
+      # Its image downloads the cargo-deny binary itself, with no checksum; acceptable here: the token is read-only and there are no secrets, so the worst case is a wrong pass or fail.
       - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa
         with:
           command: check

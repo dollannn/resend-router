@@ -15,8 +15,13 @@ no-default-features = false
 feature-depth = 1
 
 [advisories]
-# Vulnerabilities and unsound code from the RustSec database fail the check; unmaintained
-# and yanked crates are reported (cargo-deny's defaults).
+# Every vulnerability advisory fails the check. The three settings below are explicit because
+# cargo-deny 0.22's defaults cover direct dependencies only (`workspace`): with `all`, an
+# unsound or unmaintained advisory for any locked crate, direct or transitive, fails it; so
+# does a yanked version.
+unsound = "all"
+unmaintained = "all"
+yanked = "deny"
 ignore = []
 
 [licenses]
