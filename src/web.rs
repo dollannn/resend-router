@@ -1,9 +1,10 @@
 use crate::{
+    alert_mail::ALERT_EMAIL_TAG,
     config::Config,
     db::{Db, EnqueueOutcome},
     error::AppError,
     intel::{self, Intel, recorder::Recorder},
-    resend::{parse_event_for_routing, verify_webhook_signature},
+    resend::{parse_event_for_routing_with, verify_webhook_signature},
     router::RouteMatcher,
 };
 use axum::{
@@ -179,7 +180,15 @@ async fn route_webhook(
     headers: &HeaderMap,
     body: &Bytes,
 ) -> Result<StatusCode, AppError> {
-    let event = parse_event_for_routing(body)?;
+    let alert_email = state
+        .config
+        .intel
+        .as_ref()
+        .and_then(|intel| intel.alert_email.as_ref());
+    let event = parse_event_for_routing_with(body, alert_email)?;
+    if event.own_alert_mail {
+        return keep_alert_mail_event(state, headers, body, &event).await;
+    }
     let destinations = state.routes.match_destinations(&event);
 
     if destinations.is_empty() {
@@ -229,5 +238,43 @@ async fn route_webhook(
         }
     }
 
+    Ok(StatusCode::ACCEPTED)
+}
+
+/// The router's own alert mail: stored as received (raw body included, so deduplicated and
+/// deleted with event retention like any other event) with no delivery, never forwarded. A
+/// bounce or complaint logs one `warn` with a fixed message and the tag only, so a dead
+/// operator address is noticed without logging it.
+async fn keep_alert_mail_event(
+    state: &AppState,
+    headers: &HeaderMap,
+    body: &Bytes,
+    event: &crate::resend::ResendEventForRouting,
+) -> Result<StatusCode, AppError> {
+    let (tag_name, tag_value) = ALERT_EMAIL_TAG;
+    let tag = format!("{tag_name}={tag_value}");
+    let outcome = state
+        .db
+        .enqueue_event(headers, body, event, &[], state.config.retry_window())
+        .await?;
+    if let EnqueueOutcome::Inserted(event_row_id) = outcome {
+        tracing::info!(
+            event_row_id = %event_row_id,
+            resend_event_type = event.event_type.as_deref(),
+            tag,
+            "kept the router's own alert mail event; it is not forwarded"
+        );
+        match event.event_type.as_deref() {
+            Some("email.bounced") => tracing::warn!(
+                tag,
+                "the router's alert mail bounced: an ALERT_EMAIL_TO address may not receive alerts"
+            ),
+            Some("email.complained") => tracing::warn!(
+                tag,
+                "the router's alert mail was reported as spam by an ALERT_EMAIL_TO recipient"
+            ),
+            _ => {}
+        }
+    }
     Ok(StatusCode::ACCEPTED)
 }

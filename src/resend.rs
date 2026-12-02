@@ -1,4 +1,8 @@
-use crate::error::{AppError, AppResult};
+use crate::{
+    alert_mail::is_own_alert_mail,
+    config::AlertEmailConfig,
+    error::{AppError, AppResult},
+};
 use axum::http::HeaderMap;
 use base64::{Engine as _, engine::general_purpose};
 use hmac::{Hmac, Mac};
@@ -15,6 +19,9 @@ pub struct ResendEventForRouting {
     pub event_type: Option<String>,
     pub from_domain: Option<String>,
     pub to_domains: Vec<String>,
+    /// The router's own alert mail ([`is_own_alert_mail`]): stored as received, matches no
+    /// destination.
+    pub own_alert_mail: bool,
 }
 
 pub fn verify_webhook_signature(
@@ -61,7 +68,17 @@ pub fn verify_webhook_signature(
     Err(AppError::signature("no matching v1 signature"))
 }
 
+/// Parses the routing fields without the alert-email configuration (`own_alert_mail` false).
 pub fn parse_event_for_routing(body: &[u8]) -> AppResult<ResendEventForRouting> {
+    parse_event_for_routing_with(body, None)
+}
+
+/// Parses the routing fields; `own_alert_mail` is set for the router's own alert mail as
+/// configured by `alert_email`.
+pub fn parse_event_for_routing_with(
+    body: &[u8],
+    alert_email: Option<&AlertEmailConfig>,
+) -> AppResult<ResendEventForRouting> {
     let value = serde_json::from_slice::<Value>(body)
         .map_err(|error| AppError::bad_request(format!("invalid json payload: {error}")))?;
 
@@ -87,6 +104,7 @@ pub fn parse_event_for_routing(body: &[u8]) -> AppResult<ResendEventForRouting> 
         event_type,
         from_domain,
         to_domains,
+        own_alert_mail: is_own_alert_mail(alert_email, &value),
     })
 }
 

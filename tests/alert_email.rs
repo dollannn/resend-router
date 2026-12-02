@@ -737,3 +737,87 @@ async fn a_tagged_event_that_is_not_the_alert_mail_is_counted() {
     assert_eq!(facts_from(&app, "hard_bounce").await, 1);
     app.cleanup().await;
 }
+
+/// The router's own alert mail is never forwarded: stored as received, no delivery, even with
+/// a destination for its From domain and a catch-all. Ordinary mail from that domain routes.
+#[tokio::test]
+async fn the_alert_mail_events_are_kept_but_never_forwarded() {
+    let resend = MockResend::start(&[]).await;
+    let mut catch_all = common::destination("everything", "http://127.0.0.1:9/unused", "x.example");
+    catch_all.from_domains.clear();
+    catch_all.catch_all = true;
+    let app = spawn_app(AppOptions {
+        destinations: vec![
+            common::destination("by-from", "http://127.0.0.1:9/unused", "alerts.example"),
+            catch_all,
+        ],
+        intel_config: Some(config_with_email(&resend.url)),
+        ..AppOptions::default()
+    })
+    .await;
+
+    for (index, (event_type, bounce)) in [
+        ("email.sent", None),
+        ("email.delivered", None),
+        ("email.bounced", Some("Permanent")),
+        ("email.complained", None),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let status = app
+            .post_webhook(
+                &format!("msg_own_alert_{index}"),
+                &tagged(event_type, FROM, OPERATOR, bounce),
+            )
+            .await;
+        assert_eq!(status.as_u16(), 202, "{event_type}");
+    }
+    // A replay is a duplicate, as for any stored event.
+    app.post_webhook(
+        "msg_own_alert_0",
+        &tagged("email.sent", FROM, OPERATOR, None),
+    )
+    .await;
+    assert_eq!(
+        app.db
+            .count("SELECT count(*) FROM webhook_events WHERE matched_destination_count = 0")
+            .await,
+        4,
+        "stored as received"
+    );
+    assert_eq!(
+        app.db.count("SELECT count(*) FROM delivery_jobs").await,
+        0,
+        "nothing forwarded"
+    );
+
+    // Ordinary mail from the same From domain (another sender, tagged or not, or the alert
+    // sender to someone else) routes to both destinations.
+    for (index, body) in [
+        tagged("email.sent", "News <news@alerts.example>", OPERATOR, None),
+        common::event_body("email.sent", FROM, OPERATOR, None),
+        tagged(
+            "email.sent",
+            FROM,
+            "made-up-customer@customer.example",
+            None,
+        ),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let status = app
+            .post_webhook(&format!("msg_ordinary_{index}"), body)
+            .await;
+        assert_eq!(status.as_u16(), 202);
+    }
+    assert_eq!(
+        app.db.count("SELECT count(*) FROM delivery_jobs").await,
+        6,
+        "three events, two destinations each"
+    );
+
+    resend.stop();
+    app.cleanup().await;
+}

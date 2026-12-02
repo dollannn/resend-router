@@ -15,7 +15,12 @@ impl RouteMatcher {
         Self { destinations }
     }
 
+    /// The router's own alert mail matches nothing, whatever `from_domains`, `to_domains` or
+    /// `catch_all` say: its events carry the operator's addresses, and no product sent it.
     pub fn match_destinations(&self, event: &ResendEventForRouting) -> Vec<DestinationConfig> {
+        if event.own_alert_mail {
+            return Vec::new();
+        }
         self.destinations
             .iter()
             .filter(|destination| destination_matches(destination, event))
@@ -120,12 +125,37 @@ mod tests {
             event_type: Some("email.delivered".to_string()),
             from_domain: Some("example.com".to_string()),
             to_domains: vec!["customer.com".to_string()],
+            own_alert_mail: false,
         };
 
         let matched = matcher.match_destinations(&event);
 
         assert_eq!(matched.len(), 1);
         assert_eq!(matched[0].name, "app");
+    }
+
+    #[test]
+    fn the_router_alert_mail_matches_nothing() {
+        let destination = |name: &str, catch_all: bool| DestinationConfig {
+            name: name.to_string(),
+            url: "https://app.example.com/webhooks/resend".to_string(),
+            from_domains: vec!["example.com".to_string()],
+            to_domains: vec!["customer.com".to_string()],
+            event_types: vec![],
+            catch_all,
+            signing_secret_env: None,
+        };
+        let matcher = RouteMatcher::new(vec![destination("app", false), destination("all", true)]);
+        let mut event = ResendEventForRouting {
+            event_id: Some("email_123".to_string()),
+            event_type: Some("email.bounced".to_string()),
+            from_domain: Some("example.com".to_string()),
+            to_domains: vec!["customer.com".to_string()],
+            own_alert_mail: false,
+        };
+        assert_eq!(matcher.match_destinations(&event).len(), 2);
+        event.own_alert_mail = true;
+        assert!(matcher.match_destinations(&event).is_empty());
     }
 
     #[test]
@@ -144,6 +174,7 @@ mod tests {
             event_type: Some("email.delivered".to_string()),
             from_domain: Some("example.com".to_string()),
             to_domains: vec![],
+            own_alert_mail: false,
         };
 
         assert!(matcher.match_destinations(&event).is_empty());
