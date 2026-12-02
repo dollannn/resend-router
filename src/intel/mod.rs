@@ -23,7 +23,7 @@ pub mod schema;
 pub mod store;
 pub mod verdict;
 
-use crate::config::IntelConfig;
+use crate::config::{AlertEmailConfig, IntelConfig};
 use address::AddressHasher;
 use clients::ClientRegistry;
 use dns::MailDns;
@@ -62,6 +62,7 @@ pub struct Intel {
     /// Checks' follow-up writes running now.
     pub follow_ups: check::FollowUps,
     pub alert_webhook_url: Option<String>,
+    pub alert_email: Option<AlertEmailConfig>,
 }
 
 impl Intel {
@@ -77,6 +78,7 @@ impl Intel {
             lookups: lookup::Lookups::default(),
             follow_ups: check::FollowUps::default(),
             alert_webhook_url: config.alert_webhook_url.clone(),
+            alert_email: config.alert_email.clone(),
         }
     }
 

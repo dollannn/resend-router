@@ -290,6 +290,7 @@ pub fn intel_config() -> IntelConfig {
             token_sha256: Sha256::digest(CLIENT_TOKEN.as_bytes()).into(),
         }],
         alert_webhook_url: None,
+        alert_email: None,
         check_rate_limit_per_minute: 1000,
         database_max_connections: 3,
     }

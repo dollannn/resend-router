@@ -20,16 +20,22 @@ const REQUIRED: [(&str, &str); 4] = [
         r#"[{"name":"main","url":"https://made-up.example/hook","from_domains":["made-up.example"]}]"#,
     ),
 ];
-const OPTIONAL: [&str; 7] = [
+const OPTIONAL: [&str; 10] = [
     "INTEL_HASH_KEY",
     "INTEL_CLIENTS_JSON",
     "ALERT_WEBHOOK_URL",
+    "ALERT_EMAIL_TO",
+    "ALERT_EMAIL_FROM",
+    "ALERT_RESEND_API_KEY",
     "INTEL_CHECK_RATE_LIMIT_PER_MINUTE",
     "INTEL_DATABASE_MAX_CONNECTIONS",
     "EVENT_RETENTION_DAYS",
     "ROUTES_JSON",
 ];
 const KEY: &str = "made-up-intel-hash-key-0123456789abcdef";
+const EMAIL_TO: &str = "made-up-ops@made-up.example, made-up-oncall@made-up.example";
+const EMAIL_FROM: &str = "  Made-up Router   <made-up-alerts@made-up.example> ";
+const RESEND_KEY: &str = "re_made_up_0123456789abcdef";
 const CLIENTS: &str = r#"[{"name":"made-up-client","token_sha256":"9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"}]"#;
 
 fn load(extra: &[(&str, &str)]) -> (Config, Vec<ConfigProblem>) {
@@ -53,6 +59,7 @@ enum Expect {
     IntelOff,
     IntelOnWithoutClients,
     IntelOnWithoutAlerts,
+    IntelOnWithoutAlertEmail,
     RetentionOff,
     RateLimitDefault,
     PoolDefault,
@@ -71,16 +78,38 @@ fn optional_variables_never_stop_startup() {
         ("INTEL_HASH_KEY", KEY),
         ("INTEL_CLIENTS_JSON", CLIENTS),
         ("ALERT_WEBHOOK_URL", "https://made-up.example/alerts"),
+        ("ALERT_EMAIL_TO", EMAIL_TO),
+        ("ALERT_EMAIL_FROM", EMAIL_FROM),
+        ("ALERT_RESEND_API_KEY", RESEND_KEY),
         ("EVENT_RETENTION_DAYS", "30"),
     ]);
     assert!(problems.is_empty(), "{problems:?}");
     let intel = config.intel.as_ref().unwrap();
     assert_eq!(intel.clients.len(), 1);
     assert!(intel.alert_webhook_url.is_some());
+    let email = intel.alert_email.as_ref().unwrap();
+    assert_eq!(
+        email.to,
+        [
+            "made-up-ops@made-up.example",
+            "made-up-oncall@made-up.example"
+        ]
+    );
+    assert_eq!(
+        email.from,
+        "Made-up Router <made-up-alerts@made-up.example>"
+    );
+    assert_eq!(email.api_key, RESEND_KEY);
+    assert_eq!(email.api_url, "https://api.resend.com/emails");
     assert_eq!(config.event_retention_days, Some(30));
     let debug = format!("{config:?}");
     for secret in [
         KEY,
+        RESEND_KEY,
+        "made-up-ops",
+        "made-up-oncall",
+        "made-up-alerts",
+        "Made-up Router",
         "made-up.example/alerts",
         "made-up-router-signing-secret",
         "bWFkZS11cC1rZXk",
@@ -145,6 +174,88 @@ fn optional_variables_never_stop_startup() {
             "ALERT_WEBHOOK_URL",
             Expect::IntelOnWithoutAlerts,
         ),
+        // Alerts by email: all three or none, each value checked, the key required.
+        (
+            vec![("INTEL_HASH_KEY", KEY), ("ALERT_EMAIL_TO", EMAIL_TO)],
+            "ALERT_EMAIL_FROM",
+            Expect::IntelOnWithoutAlertEmail,
+        ),
+        (
+            vec![
+                ("INTEL_HASH_KEY", KEY),
+                ("ALERT_EMAIL_TO", EMAIL_TO),
+                ("ALERT_EMAIL_FROM", EMAIL_FROM),
+            ],
+            "ALERT_RESEND_API_KEY",
+            Expect::IntelOnWithoutAlertEmail,
+        ),
+        (
+            vec![
+                ("INTEL_HASH_KEY", KEY),
+                ("ALERT_RESEND_API_KEY", RESEND_KEY),
+            ],
+            "ALERT_EMAIL_TO",
+            Expect::IntelOnWithoutAlertEmail,
+        ),
+        (
+            vec![
+                ("INTEL_HASH_KEY", KEY),
+                ("ALERT_EMAIL_TO", "made-up nonsense"),
+                ("ALERT_EMAIL_FROM", EMAIL_FROM),
+                ("ALERT_RESEND_API_KEY", RESEND_KEY),
+            ],
+            "ALERT_EMAIL_TO",
+            Expect::IntelOnWithoutAlertEmail,
+        ),
+        (
+            vec![
+                ("INTEL_HASH_KEY", KEY),
+                (
+                    "ALERT_EMAIL_TO",
+                    "Made-up Ops <made-up-ops@made-up.example>",
+                ),
+                ("ALERT_EMAIL_FROM", EMAIL_FROM),
+                ("ALERT_RESEND_API_KEY", RESEND_KEY),
+            ],
+            "ALERT_EMAIL_TO",
+            Expect::IntelOnWithoutAlertEmail,
+        ),
+        (
+            vec![
+                ("INTEL_HASH_KEY", KEY),
+                ("ALERT_EMAIL_TO", EMAIL_TO),
+                ("ALERT_EMAIL_FROM", "made-up-alerts.example"),
+                ("ALERT_RESEND_API_KEY", RESEND_KEY),
+            ],
+            "ALERT_EMAIL_FROM",
+            Expect::IntelOnWithoutAlertEmail,
+        ),
+        (
+            vec![
+                ("INTEL_HASH_KEY", KEY),
+                ("ALERT_EMAIL_TO", EMAIL_TO),
+                ("ALERT_EMAIL_FROM", "<made-up-alerts@made-up.example>"),
+                ("ALERT_RESEND_API_KEY", RESEND_KEY),
+            ],
+            "ALERT_EMAIL_FROM",
+            Expect::IntelOnWithoutAlertEmail,
+        ),
+        (
+            vec![
+                ("INTEL_HASH_KEY", KEY),
+                ("ALERT_EMAIL_TO", EMAIL_TO),
+                ("ALERT_EMAIL_FROM", EMAIL_FROM),
+                // The webhook secret pasted by mistake.
+                ("ALERT_RESEND_API_KEY", "whsec_bWFkZS11cC1rZXk="),
+            ],
+            "ALERT_RESEND_API_KEY",
+            Expect::IntelOnWithoutAlertEmail,
+        ),
+        (
+            vec![("ALERT_RESEND_API_KEY", RESEND_KEY)],
+            "ALERT_RESEND_API_KEY",
+            Expect::IntelOff,
+        ),
         (
             vec![("EVENT_RETENTION_DAYS", "thirty-made-up")],
             "EVENT_RETENTION_DAYS",
@@ -198,6 +309,9 @@ fn optional_variables_never_stop_startup() {
             }
             Expect::IntelOnWithoutAlerts => {
                 assert!(config.intel.as_ref().unwrap().alert_webhook_url.is_none())
+            }
+            Expect::IntelOnWithoutAlertEmail => {
+                assert!(config.intel.as_ref().unwrap().alert_email.is_none())
             }
             Expect::RetentionOff => assert!(config.event_retention_days.is_none()),
             Expect::RateLimitDefault => assert_eq!(

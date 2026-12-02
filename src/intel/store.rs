@@ -39,6 +39,9 @@ pub enum RecordOutcome {
     Duplicate,
     /// Opens, clicks, inbound mail and the like leave no fact.
     NoSignal,
+    /// The router's own alert mail leaves no fact either, so its bounce or complaint cannot
+    /// count against its sender domain and raise another alert.
+    AlertMail,
 }
 
 /// Longest stored values of the free-text fields Resend sends.
@@ -62,6 +65,9 @@ pub async fn record_event(
     origin: Origin,
     event: &IntelEvent,
 ) -> AppResult<RecordOutcome> {
+    if event.alert_mail {
+        return Ok(RecordOutcome::AlertMail);
+    }
     let Some(signal) = event.signal() else {
         return Ok(RecordOutcome::NoSignal);
     };

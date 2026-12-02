@@ -42,8 +42,40 @@ pub struct IntelConfig {
     pub hash_key: Vec<u8>,
     pub clients: Vec<IntelClientConfig>,
     pub alert_webhook_url: Option<String>,
+    /// Sending-health alerts by email through Resend's API: `ALERT_EMAIL_TO`,
+    /// `ALERT_EMAIL_FROM` and `ALERT_RESEND_API_KEY`, all three or none.
+    pub alert_email: Option<AlertEmailConfig>,
     pub check_rate_limit_per_minute: u32,
     pub database_max_connections: u32,
+}
+
+/// Resend's send-email endpoint.
+pub const RESEND_EMAILS_URL: &str = "https://api.resend.com/emails";
+/// Resend takes at most 50 recipients per email.
+pub const MAX_ALERT_EMAIL_RECIPIENTS: usize = 50;
+
+/// Where and how alert mails are sent. `Debug` shows only the number of recipients.
+#[derive(Clone, PartialEq, Eq)]
+pub struct AlertEmailConfig {
+    /// Plain addresses, at least one.
+    pub to: Vec<String>,
+    /// `sender@domain` or `Name <sender@domain>`, on a domain verified at Resend.
+    pub from: String,
+    pub api_key: String,
+    /// [`RESEND_EMAILS_URL`]; tests point it at a mock.
+    pub api_url: String,
+}
+
+impl std::fmt::Debug for AlertEmailConfig {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("AlertEmailConfig")
+            .field("to", &format!("<{} redacted>", self.to.len()))
+            .field("from", &"<redacted>")
+            .field("api_key", &"<redacted>")
+            .field("api_url", &self.api_url)
+            .finish()
+    }
 }
 
 /// A wrong optional setting, or an unknown key in a destination: logged once at `error` naming
@@ -93,6 +125,7 @@ impl std::fmt::Debug for IntelConfig {
                 "alert_webhook_url",
                 &self.alert_webhook_url.as_ref().map(|_| "<redacted>"),
             )
+            .field("alert_email", &self.alert_email)
             .field(
                 "check_rate_limit_per_minute",
                 &self.check_rate_limit_per_minute,
@@ -435,6 +468,7 @@ fn parse_intel_config(vars: Lookup<'_>, problems: &mut Vec<ConfigProblem>) -> Op
     let hash_key = vars("INTEL_HASH_KEY");
     let clients_raw = optional_env(vars, "INTEL_CLIENTS_JSON");
     let alert_raw = optional_env(vars, "ALERT_WEBHOOK_URL");
+    let alert_email_raw = ALERT_EMAIL_VARIABLES.map(|variable| optional_env(vars, variable));
 
     let off_without_key = |problems: &mut Vec<ConfigProblem>| {
         if clients_raw.is_some() {
@@ -450,6 +484,15 @@ fn parse_intel_config(vars: Lookup<'_>, problems: &mut Vec<ConfigProblem>) -> Op
                 "ALERT_WEBHOOK_URL",
                 "is set but INTEL_HASH_KEY is not usable; ignored",
             );
+        }
+        for (variable, raw) in ALERT_EMAIL_VARIABLES.iter().zip(&alert_email_raw) {
+            if raw.is_some() {
+                problem(
+                    problems,
+                    variable,
+                    "is set but INTEL_HASH_KEY is not usable; ignored",
+                );
+            }
         }
     };
 
@@ -508,11 +551,13 @@ fn parse_intel_config(vars: Lookup<'_>, problems: &mut Vec<ConfigProblem>) -> Op
         }
         None => None,
     };
+    let alert_email = parse_alert_email(&alert_email_raw, problems);
 
     Some(IntelConfig {
         hash_key: hash_key.into_bytes(),
         clients,
         alert_webhook_url,
+        alert_email,
         check_rate_limit_per_minute: positive_or_default(
             vars,
             problems,
@@ -526,6 +571,164 @@ fn parse_intel_config(vars: Lookup<'_>, problems: &mut Vec<ConfigProblem>) -> Op
             DEFAULT_INTEL_DATABASE_MAX_CONNECTIONS,
         ),
     })
+}
+
+/// The alert-email variables, in the order their problems are reported.
+const ALERT_EMAIL_VARIABLES: [&str; 3] =
+    ["ALERT_EMAIL_TO", "ALERT_EMAIL_FROM", "ALERT_RESEND_API_KEY"];
+
+/// All three alert-email variables or none. A partial set yields one problem naming the first
+/// missing variable; each wrong value one problem naming its variable. Either way the feature
+/// is off. Messages never quote a value.
+fn parse_alert_email(
+    raw: &[Option<String>; 3],
+    problems: &mut Vec<ConfigProblem>,
+) -> Option<AlertEmailConfig> {
+    if raw.iter().all(Option::is_none) {
+        return None;
+    }
+    let missing = ALERT_EMAIL_VARIABLES
+        .iter()
+        .zip(raw)
+        .filter(|(_, value)| value.is_none())
+        .map(|(variable, _)| *variable)
+        .collect::<Vec<_>>();
+    if let Some((first, others)) = missing.split_first() {
+        let also = if others.is_empty() {
+            String::new()
+        } else {
+            format!(" (nor {})", others.join(", "))
+        };
+        problem(
+            problems,
+            first,
+            &format!(
+                "is not set{also}; ALERT_EMAIL_TO, ALERT_EMAIL_FROM and ALERT_RESEND_API_KEY go together, so alerts are not emailed"
+            ),
+        );
+        return None;
+    }
+
+    let [Some(to), Some(from), Some(api_key)] = raw else {
+        return None;
+    };
+    let to = parse_alert_recipients(to);
+    let from = parse_alert_sender(from);
+    let api_key = parse_resend_api_key(api_key);
+    for (variable, result) in ALERT_EMAIL_VARIABLES.iter().zip([
+        to.as_ref().err(),
+        from.as_ref().err(),
+        api_key.as_ref().err(),
+    ]) {
+        if let Some(message) = result {
+            problem(
+                problems,
+                variable,
+                &format!("{message}; alerts are not emailed"),
+            );
+        }
+    }
+
+    Some(AlertEmailConfig {
+        to: to.ok()?,
+        from: from.ok()?,
+        api_key: api_key.ok()?,
+        api_url: RESEND_EMAILS_URL.to_string(),
+    })
+}
+
+/// `ALERT_EMAIL_TO`: plain addresses separated by commas (empty entries are skipped).
+pub fn parse_alert_recipients(raw: &str) -> Result<Vec<String>, String> {
+    let addresses = raw
+        .split(',')
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+        .map(ToString::to_string)
+        .collect::<Vec<_>>();
+    if addresses.is_empty() {
+        return Err("holds no address".to_string());
+    }
+    if addresses.len() > MAX_ALERT_EMAIL_RECIPIENTS {
+        return Err(format!(
+            "lists more than {MAX_ALERT_EMAIL_RECIPIENTS} addresses (Resend's limit)"
+        ));
+    }
+    if let Some(index) = addresses
+        .iter()
+        .position(|address| !is_plain_address(address))
+    {
+        return Err(format!(
+            "entry {index} is not a plain address such as name@example.com (no display name)"
+        ));
+    }
+    Ok(addresses)
+}
+
+/// `ALERT_EMAIL_FROM`: `sender@domain` or `Name <sender@domain>`. Returned trimmed, with one
+/// space between the name and the address.
+pub fn parse_alert_sender(raw: &str) -> Result<String, String> {
+    const SHAPE: &str = "is not sender@your-domain or Name <sender@your-domain>";
+    let value = raw.trim();
+    let Some(inner) = value.strip_suffix('>') else {
+        return if is_plain_address(value) {
+            Ok(value.to_string())
+        } else {
+            Err(SHAPE.to_string())
+        };
+    };
+    let Some((name, address)) = inner.rsplit_once('<') else {
+        return Err(SHAPE.to_string());
+    };
+    let name = name.trim();
+    if name.is_empty() || !is_plain_address(address) {
+        return Err(SHAPE.to_string());
+    }
+    if name.chars().count() > 100
+        || name
+            .chars()
+            .any(|character| character.is_control() || "\"<>,;\\@".contains(character))
+    {
+        return Err(
+            "has a display name longer than 100 characters or with a quote, angle bracket, comma, semicolon, backslash, @ or control character".to_string(),
+        );
+    }
+    Ok(format!("{name} <{address}>"))
+}
+
+/// `ALERT_RESEND_API_KEY`: trimmed; Resend's keys start with `re_`.
+pub fn parse_resend_api_key(raw: &str) -> Result<String, String> {
+    let key = raw.trim();
+    if !key.starts_with("re_") || key.len() < 10 || key.len() > 200 {
+        return Err("does not look like a Resend API key (re_ followed by the key)".to_string());
+    }
+    if !key.bytes().all(|byte| byte.is_ascii_graphic()) {
+        return Err("has a character a Resend API key does not have".to_string());
+    }
+    Ok(key.to_string())
+}
+
+/// `local@domain` with an ASCII local part free of spaces, quotes, brackets and separators,
+/// and a domain of at least two DNS labels (an internationalised domain in its `xn--` form).
+fn is_plain_address(address: &str) -> bool {
+    let Some((local, domain)) = address.rsplit_once('@') else {
+        return false;
+    };
+    let local_ok = (1..=64).contains(&local.len())
+        && local
+            .bytes()
+            .all(|byte| byte.is_ascii_graphic() && !b"@<>()[]\\,;:\"".contains(&byte));
+    let labels = domain.split('.').collect::<Vec<_>>();
+    let domain_ok = domain.len() <= 253
+        && labels.len() >= 2
+        && labels.iter().all(|label| {
+            (1..=63).contains(&label.len())
+                && label
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+        });
+    local_ok && domain_ok
 }
 
 fn positive_or_default(
@@ -798,7 +1001,73 @@ fn parse_destinations(
 
 #[cfg(test)]
 mod tests {
-    use super::{DestinationConfig, parse_intel_clients};
+    use super::{
+        DestinationConfig, parse_alert_recipients, parse_alert_sender, parse_intel_clients,
+        parse_resend_api_key,
+    };
+
+    #[test]
+    fn parses_alert_email_values() {
+        assert_eq!(
+            parse_alert_recipients(" ops@stable.se,  oncall@sub.compact.se ,").unwrap(),
+            ["ops@stable.se", "oncall@sub.compact.se"]
+        );
+        assert_eq!(
+            parse_alert_recipients("first.last+tag@xn--bcher-kva.example").unwrap(),
+            ["first.last+tag@xn--bcher-kva.example"]
+        );
+        for wrong in [
+            "",
+            " , ",
+            "ops",
+            "ops@localhost",
+            "Ops <ops@stable.se>",
+            "ops@stable.se oncall@stable.se",
+            "ops@stable..se",
+            "ops@-stable.se",
+            "ops@bücher.example",
+            "\"ops\"@stable.se",
+        ] {
+            assert!(parse_alert_recipients(wrong).is_err(), "{wrong}");
+        }
+        let fifty = vec!["ops@stable.se"; 50].join(",");
+        assert_eq!(parse_alert_recipients(&fifty).unwrap().len(), 50);
+        assert!(parse_alert_recipients(&format!("{fifty},ops@stable.se")).is_err());
+
+        assert_eq!(
+            parse_alert_sender(" alerts@stable.se ").unwrap(),
+            "alerts@stable.se"
+        );
+        assert_eq!(
+            parse_alert_sender("  Stable Alerts   <alerts@stable.se>").unwrap(),
+            "Stable Alerts <alerts@stable.se>"
+        );
+        for wrong in [
+            "<alerts@stable.se>",
+            "Stable <alerts@stable.se",
+            "Stable alerts@stable.se>",
+            "Stable, Inc <alerts@stable.se>",
+            "\"Stable\" <alerts@stable.se>",
+            "Stable <x> <alerts@stable.se>",
+            "Stable\r\nBcc: x <alerts@stable.se>",
+            "ops@stable.se <alerts@stable.se>",
+        ] {
+            assert!(parse_alert_sender(wrong).is_err(), "{wrong:?}");
+        }
+
+        assert_eq!(
+            parse_resend_api_key(" re_123456789abc\n").unwrap(),
+            "re_123456789abc"
+        );
+        for wrong in [
+            "re_",
+            "re_short",
+            "whsec_0123456789abcdef",
+            "re_0123 456789",
+        ] {
+            assert!(parse_resend_api_key(wrong).is_err(), "{wrong}");
+        }
+    }
 
     #[test]
     fn parses_intel_clients() {

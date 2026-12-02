@@ -4,7 +4,9 @@
 //! meaningful if the Resend webhook is not subscribed to `email.sent`.
 
 use super::{Intel, learning::LEARNING_WINDOW_DAYS};
-use crate::{delivery::USER_AGENT, error::AppResult, signing::sign_delivery};
+use crate::{
+    config::AlertEmailConfig, delivery::USER_AGENT, error::AppResult, signing::sign_delivery,
+};
 use serde::Serialize;
 use sqlx::{FromRow, PgPool};
 use std::collections::BTreeMap;
@@ -21,8 +23,12 @@ pub const COMPLAINT_RATE_ALERT: f64 = 0.0005;
 pub const ALERT_WINDOW_DAYS: i64 = 7;
 /// `x-resend-router-destination` of an alert POST.
 pub const ALERT_DESTINATION: &str = "sending-health-alert";
-/// An unconfirmed alert POST is tried again after this long.
+/// An unconfirmed alert POST or alert mail is tried again after this long.
 const ALERT_RETRY_AFTER_MINUTES: i64 = 4;
+/// Resend tag (name, value) on the router's own alert mails. Their events come back through
+/// the webhook like any other mail's; the recorder leaves no fact for an event that carries
+/// it, so an alert mail that bounces cannot raise another alert.
+pub const ALERT_EMAIL_TAG: (&str, &str) = ("resend_router", "sending_health_alert");
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize)]
 pub struct WindowStats {
@@ -328,9 +334,20 @@ pub async fn run_alert_check(
         }
     }
 
-    if let Some(url) = &intel.alert_webhook_url {
-        notify_pending(intel, client, url, signing_secret, today).await?;
+    // The webhook and the mail are independent: either may fail without holding back the other.
+    let webhook = match &intel.alert_webhook_url {
+        Some(url) => notify_pending(intel, client, url, signing_secret, today).await,
+        None => Ok(()),
+    };
+    let email = match &intel.alert_email {
+        Some(email) => email_pending(intel, client, email, today).await,
+        None => Ok(()),
+    };
+    if let (Err(_), Err(error)) = (&webhook, &email) {
+        // The caller logs the webhook's error; this one would be lost.
+        tracing::error!(%error, "sending the sending health alert mails failed");
     }
+    webhook.and(email)?;
 
     Ok(raised)
 }
@@ -398,6 +415,166 @@ async fn notify_pending(
     Ok(())
 }
 
+/// Mails each of today's alerts that Resend has not confirmed yet, at most once every
+/// `ALERT_RETRY_AFTER_MINUTES` per alert, for the rest of the alert's UTC day. Every attempt
+/// carries the alert id as Resend's `Idempotency-Key`, so an attempt whose answer was lost (a
+/// time-out, a restart) and its retry make one mail; once confirmed, never again.
+async fn email_pending(
+    intel: &Intel,
+    client: &reqwest::Client,
+    email: &AlertEmailConfig,
+    today: Date,
+) -> AppResult<()> {
+    let pending = sqlx::query_as::<_, AlertRow>(
+        r#"
+        UPDATE intel_health_alerts
+        SET email_attempted_at = now()
+        WHERE id IN (
+            SELECT id
+            FROM intel_health_alerts
+            WHERE emailed_at IS NULL
+              AND day = $1
+              AND (
+                  email_attempted_at IS NULL
+                  OR email_attempted_at < now() - ($2::double precision * interval '1 minute')
+              )
+            FOR UPDATE SKIP LOCKED
+        )
+        RETURNING id, sender_domain, day, sends, delivered, hard_bounces, complaints,
+                  hard_bounce_rate, complaint_rate
+        "#,
+    )
+    .bind(today)
+    .bind(ALERT_RETRY_AFTER_MINUTES as f64)
+    .fetch_all(&intel.pool)
+    .await?;
+
+    for alert in pending {
+        // Never the API key, the recipients or Resend's answer: the status only.
+        match send_alert_email(client, email, &alert).await {
+            Ok(status) if status.is_success() => {
+                sqlx::query("UPDATE intel_health_alerts SET emailed_at = now() WHERE id = $1")
+                    .bind(alert.id)
+                    .execute(&intel.pool)
+                    .await?;
+                tracing::info!(
+                    alert_id = %alert.id,
+                    sender_domain = %alert.sender_domain,
+                    "alert email sent"
+                );
+            }
+            Ok(status) => tracing::warn!(
+                alert_id = %alert.id,
+                sender_domain = %alert.sender_domain,
+                status = status.as_u16(),
+                "alert email refused by Resend; will retry"
+            ),
+            Err(error) => tracing::warn!(
+                alert_id = %alert.id,
+                sender_domain = %alert.sender_domain,
+                timeout = error.is_timeout(),
+                %error,
+                "alert email failed; will retry"
+            ),
+        }
+    }
+
+    Ok(())
+}
+
+async fn send_alert_email(
+    client: &reqwest::Client,
+    email: &AlertEmailConfig,
+    alert: &AlertRow,
+) -> Result<reqwest::StatusCode, reqwest::Error> {
+    let mail = AlertMail::new(alert);
+    let (tag_name, tag_value) = ALERT_EMAIL_TAG;
+    let body = serde_json::to_vec(&serde_json::json!({
+        "from": email.from,
+        "to": email.to,
+        "subject": mail.subject,
+        "text": mail.text,
+        "tags": [{ "name": tag_name, "value": tag_value }],
+    }))
+    .expect("alert mail serialises");
+
+    // `bearer_auth` marks the header sensitive. The body of the answer is never read.
+    let response = client
+        .post(&email.api_url)
+        .bearer_auth(&email.api_key)
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .header(reqwest::header::USER_AGENT, USER_AGENT)
+        .header("Idempotency-Key", alert.id.to_string())
+        .body(body)
+        .send()
+        .await?;
+
+    Ok(response.status())
+}
+
+/// The plain-text alert mail: built from the alert's own numbers and the thresholds only, so
+/// it holds no address, no message content and no link.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AlertMail {
+    pub subject: String,
+    pub text: String,
+}
+
+impl AlertMail {
+    fn new(alert: &AlertRow) -> Self {
+        let mut exceeded = Vec::new();
+        if alert.hard_bounce_rate > HARD_BOUNCE_RATE_ALERT {
+            exceeded.push(format!("hard bounces {}", percent(alert.hard_bounce_rate)));
+        }
+        if alert.complaint_rate > COMPLAINT_RATE_ALERT {
+            exceeded.push(format!("complaints {}", percent(alert.complaint_rate)));
+        }
+        if exceeded.is_empty() {
+            // Only if the thresholds were raised since the alert.
+            exceeded.push(format!("hard bounces {}", percent(alert.hard_bounce_rate)));
+        }
+        let subject = format!(
+            "Sending health: {} {} ({ALERT_WINDOW_DAYS} days)",
+            alert.sender_domain,
+            exceeded.join(", ")
+        );
+
+        let first_day = alert.day - time::Duration::days(ALERT_WINDOW_DAYS - 1);
+        let text = format!(
+            "Mail sent from {domain} is bouncing or drawing complaints above the alert thresholds.\n\
+             \n\
+             Domain:        {domain}\n\
+             Window:        {ALERT_WINDOW_DAYS} UTC days, {first_day} to {day}\n\
+             Sends:         {sends}\n\
+             Hard bounces:  {hard_bounces} ({hard_bounce_rate}; alert above {hard_bounce_limit})\n\
+             Complaints:    {complaints} ({complaint_rate}; alert above {complaint_limit})\n\
+             \n\
+             What it means: Resend may pause sending for the whole account when these rates stay high, so find and stop what produces the bounces or complaints.\n\
+             \n\
+             Alerts need at least {MIN_SENDS_FOR_ALERT} sends in the window; there is one per sender domain and UTC day.\n\
+             Alert {id}, from resend-router.\n",
+            domain = alert.sender_domain,
+            day = alert.day,
+            sends = alert.sends,
+            hard_bounces = alert.hard_bounces,
+            hard_bounce_rate = percent(alert.hard_bounce_rate),
+            hard_bounce_limit = percent(HARD_BOUNCE_RATE_ALERT),
+            complaints = alert.complaints,
+            complaint_rate = percent(alert.complaint_rate),
+            complaint_limit = percent(COMPLAINT_RATE_ALERT),
+            id = alert.id,
+        );
+
+        Self { subject, text }
+    }
+}
+
+/// A rate as a percentage with at most two decimals: 0.031 is `3.1%`, 0.0005 is `0.05%`.
+fn percent(rate: f64) -> String {
+    let fixed = format!("{:.2}", rate * 100.0);
+    format!("{}%", fixed.trim_end_matches('0').trim_end_matches('.'))
+}
+
 async fn post_alert(
     client: &reqwest::Client,
     url: &str,
@@ -451,7 +628,67 @@ async fn post_alert(
 
 #[cfg(test)]
 mod tests {
-    use super::WindowStats;
+    use super::{AlertMail, AlertRow, WindowStats, percent};
+    use time::macros::date;
+    use uuid::Uuid;
+
+    fn alert(hard_bounces: i64, complaints: i64, sends: i64) -> AlertRow {
+        AlertRow {
+            id: Uuid::nil(),
+            sender_domain: "compact.se".to_string(),
+            day: date!(2026 - 12 - 03),
+            sends,
+            delivered: sends - hard_bounces,
+            hard_bounces,
+            complaints,
+            hard_bounce_rate: hard_bounces as f64 / sends as f64,
+            complaint_rate: complaints as f64 / sends as f64,
+        }
+    }
+
+    #[test]
+    fn percentages_keep_at_most_two_decimals() {
+        assert_eq!(percent(0.031), "3.1%");
+        assert_eq!(percent(5.0 / 120.0), "4.17%");
+        assert_eq!(percent(0.02), "2%");
+        assert_eq!(percent(0.0005), "0.05%");
+        assert_eq!(percent(0.001), "0.1%");
+        assert_eq!(percent(0.0), "0%");
+        assert_eq!(percent(0.1), "10%");
+    }
+
+    #[test]
+    fn the_alert_mail_names_what_was_exceeded_and_holds_the_numbers() {
+        let mail = AlertMail::new(&alert(31, 0, 1000));
+        assert_eq!(
+            mail.subject,
+            "Sending health: compact.se hard bounces 3.1% (7 days)"
+        );
+        for expected in [
+            "Domain:        compact.se",
+            "Window:        7 UTC days, 2026-11-27 to 2026-12-03",
+            "Sends:         1000",
+            "Hard bounces:  31 (3.1%; alert above 2%)",
+            "Complaints:    0 (0%; alert above 0.05%)",
+            "Resend may pause sending for the whole account",
+            "at least 20 sends",
+            "Alert 00000000-0000-0000-0000-000000000000",
+        ] {
+            assert!(mail.text.contains(expected), "{expected}\n{}", mail.text);
+        }
+        assert!(!mail.text.contains('@') && !mail.text.contains("http"));
+
+        let both = AlertMail::new(&alert(30, 2, 1000));
+        assert_eq!(
+            both.subject,
+            "Sending health: compact.se hard bounces 3%, complaints 0.2% (7 days)"
+        );
+        let complaints = AlertMail::new(&alert(0, 1, 1000));
+        assert_eq!(
+            complaints.subject,
+            "Sending health: compact.se complaints 0.1% (7 days)"
+        );
+    }
 
     #[test]
     fn rates_and_thresholds() {

@@ -288,6 +288,7 @@ async fn prepare_intel(config: &Config, pool: &sqlx::PgPool) -> Prepared {
     tracing::info!(
         clients = intel_config.clients.len(),
         alert_webhook = intel_config.alert_webhook_url.is_some(),
+        alert_email = intel_config.alert_email.is_some(),
         disposable_domains = lists().disposable_count(),
         mailbox_providers = lists().provider_count(),
         "email intelligence enabled"

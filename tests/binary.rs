@@ -27,6 +27,8 @@ struct Env {
     database_url: String,
     bind: String,
     hash_key: Option<String>,
+    /// More variables for this start.
+    extra: Vec<(&'static str, String)>,
 }
 
 impl Env {
@@ -37,6 +39,7 @@ impl Env {
             database_url: format!("{base}{separator}options[search_path]={}", db.schema),
             bind: format!("127.0.0.1:{}", free_port()),
             hash_key: Some(std::str::from_utf8(common::HASH_KEY).unwrap().to_string()),
+            extra: Vec::new(),
         }
     }
 
@@ -45,6 +48,7 @@ impl Env {
             database_url: format!("postgres://made-up:made-up@127.0.0.1:{}/none", free_port()),
             bind: format!("127.0.0.1:{}", free_port()),
             hash_key: Some(std::str::from_utf8(common::HASH_KEY).unwrap().to_string()),
+            extra: Vec::new(),
         }
     }
 
@@ -77,6 +81,7 @@ impl Env {
         if let Some(key) = &self.hash_key {
             command.env("INTEL_HASH_KEY", key);
         }
+        command.envs(self.extra.iter().map(|(key, value)| (key, value)));
         command
     }
 
@@ -326,6 +331,60 @@ async fn a_start_with_no_arguments_serves_healthz() {
     );
     assert_eq!(get(&format!("http://{}/healthz", env.bind)).await, 204);
     assert_eq!(get(&format!("http://{}/readyz", env.bind)).await, 204);
+    server.stop();
+    db.cleanup().await;
+}
+
+/// Alerts by email: a half-configured set (no API key) logs one `error` naming the missing
+/// variable, never a value; the router starts and serves, with intelligence on and alert mail
+/// off (`alert_email=false` on the start-up line).
+#[tokio::test]
+async fn a_half_configured_alert_email_is_logged_and_the_router_still_serves() {
+    let db = TestDb::new().await;
+    let mut env = Env::for_db(&db);
+    env.extra = vec![
+        (
+            "ALERT_EMAIL_TO",
+            "made-up-operator@made-up.example".to_string(),
+        ),
+        (
+            "ALERT_EMAIL_FROM",
+            "Made-up <made-up-sender@made-up.example>".to_string(),
+        ),
+    ];
+    let mut server = Server::start(&env);
+    assert!(
+        server.wait_for("resend-router listening", Duration::from_secs(30)),
+        "{}",
+        server.log()
+    );
+    assert!(
+        server.wait_for("email intelligence enabled", Duration::from_secs(10)),
+        "{}",
+        server.log()
+    );
+    assert_eq!(get(&format!("http://{}/healthz", env.bind)).await, 204);
+
+    let log = server.log();
+    let started = log
+        .lines()
+        .find(|line| line.contains("email intelligence enabled"))
+        .unwrap();
+    assert!(started.contains("alert_email=false"), "{started}");
+    let problems = log
+        .lines()
+        .filter(|line| line.contains("configuration problem ignored"))
+        .collect::<Vec<_>>();
+    assert_eq!(problems.len(), 1, "{log}");
+    assert!(problems[0].contains("ERROR"), "{}", problems[0]);
+    assert!(
+        problems[0].contains("variable=\"ALERT_RESEND_API_KEY\""),
+        "{}",
+        problems[0]
+    );
+    for value in ["made-up-operator", "made-up-sender", "Made-up <"] {
+        assert!(!log.contains(value), "the log shows {value}");
+    }
     server.stop();
     db.cleanup().await;
 }
