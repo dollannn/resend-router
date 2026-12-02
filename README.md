@@ -335,3 +335,7 @@ cargo run
 The integration tests in `tests/` need `TEST_DATABASE_URL`: each test creates a schema of its own in that database, migrates it, and drops it afterwards. DNS is stubbed in tests.
 
 The app requires `DATABASE_URL`, `RESEND_WEBHOOK_SECRET`, `ROUTER_SIGNING_SECRET`, and `DESTINATIONS_JSON` to start.
+
+## Dependency check
+
+`.github/workflows/deny.yml` runs `cargo deny check` against `deny.toml` on every push to `master`, on pull requests and once a day (05:37 UTC): it fails on a published RustSec vulnerability or unsound advisory for a locked crate, a licence outside the allow-list, or a crate from outside crates.io; the daily run catches advisories published after the last change. GitHub mails a failed scheduled run to the user it attributes the schedule to (whoever last changed the `cron` line, or re-enabled the workflow), and in a public repository it disables the schedule after 60 days without activity, so look at the Actions tab now and then. When it goes red, run `cargo deny check` locally, read the advisory, and update the crate with `cargo update -p <crate> --precise <fixed version>` (a `Cargo.toml` bound only if one blocks the fix), then deploy as usual; ignore an advisory in `deny.toml` only when no fix exists and the affected code is not used, with the reason and the date in a comment, and remove the ignore once a fix is out.

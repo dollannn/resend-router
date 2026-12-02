@@ -1,0 +1,72 @@
+# Policy for `cargo deny check` (cargo-deny 0.22), modelled on Stable's backend/deny.toml.
+# It runs on every push to master, on pull requests and once a day
+# (.github/workflows/deny.yml); the README says what to do when it fails.
+#
+# Rule for this file: prefer updating a crate over ignoring it. An entry under `ignore`,
+# `exceptions` or `skip` carries a comment with the reason and the date it was added.
+
+[graph]
+# Every target, so a crate used only on one platform is still checked.
+targets = []
+all-features = false
+no-default-features = false
+
+[output]
+feature-depth = 1
+
+[advisories]
+# Vulnerabilities and unsound code from the RustSec database fail the check; unmaintained
+# and yanked crates are reported (cargo-deny's defaults).
+ignore = []
+
+[licenses]
+# Stable allows MIT, Apache-2.0 and Apache-2.0 WITH LLVM-exception. This repository also
+# needs three permissive licences that Stable does not list (2026-12-02):
+#   Unicode-3.0  - unicode-ident and the icu_*/zerovec/yoke family behind idna (`url`, hickory)
+#   ISC          - ring, untrusted and rustls-webpki (TLS for reqwest and sqlx)
+#   BSD-3-Clause - subtle (a direct dependency) and matchit (axum's router)
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "Unicode-3.0",
+    "ISC",
+    "BSD-3-Clause",
+]
+confidence-threshold = 0.8
+exceptions = [
+    # 2026-12-02: the Mozilla root-certificate data is published under CDLA-Permissive-2.0.
+    { allow = ["CDLA-Permissive-2.0"], crate = "webpki-roots" },
+    # 2026-12-02: the default hasher of hashbrown 0.15, behind sqlx.
+    { allow = ["Zlib"], crate = "foldhash" },
+]
+
+[licenses.private]
+ignore = false
+registries = []
+
+[bans]
+# Duplicate versions are reported, not failed: most come from upstream crates and are
+# Windows-only.
+multiple-versions = "warn"
+wildcards = "allow"
+highlight = "all"
+workspace-default-features = "allow"
+external-default-features = "allow"
+allow = []
+deny = []
+skip = []
+skip-tree = []
+
+[sources]
+# Stricter than Stable (which warns): this repository has no git dependency, so any crate
+# from outside crates.io fails the check.
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []
+
+[sources.allow-org]
+github = []
+gitlab = []
+bitbucket = []
