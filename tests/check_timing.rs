@@ -8,7 +8,7 @@ mod common;
 use common::{
     AppOptions, CLIENT_TOKEN, StubAnswer, TestApp, reasons, spawn_app, throwaway_records,
 };
-use resend_router::intel::lookup::MAX_LOOKUPS_IN_FLIGHT;
+use resend_router::intel::{check::CHECK_TIME_LIMIT, lookup::MAX_LOOKUPS_IN_FLIGHT};
 use serde_json::{Value, json};
 use std::{
     sync::{
@@ -407,7 +407,12 @@ async fn a_slow_learned_state_write_does_not_turn_a_refusal_into_an_allow() {
         "refuse",
         &["domain_blocked", "domain_throwaway_pattern"],
     );
-    assert!(elapsed < Duration::from_millis(500), "took {elapsed:?}");
+    // Inside the check's limit with room to spare: the old bug waited for the lock until the
+    // limit and answered the fail-open allow.
+    assert!(
+        elapsed < CHECK_TIME_LIMIT - Duration::from_millis(100),
+        "took {elapsed:?}"
+    );
     holder.rollback().await.unwrap();
 
     // The write lands once the row is free.
