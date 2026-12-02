@@ -522,10 +522,10 @@ async fn intel_schema_is_applied_once_and_is_idempotent() {
 
     let first = resend_router::intel::schema::apply(&db.pool).await.unwrap();
     let second = resend_router::intel::schema::apply(&db.pool).await.unwrap();
-    assert_eq!((first, second), (3, 3));
+    assert_eq!((first, second), (4, 4));
     assert_eq!(
         db.count("SELECT count(*) FROM intel_schema_version").await,
-        3
+        4
     );
 
     // Concurrent instances: the advisory lock serialises them.
@@ -534,7 +534,7 @@ async fn intel_schema_is_applied_once_and_is_idempotent() {
         resend_router::intel::schema::apply(&pool),
         resend_router::intel::schema::apply(&pool)
     );
-    assert_eq!((a.unwrap(), b.unwrap()), (3, 3));
+    assert_eq!((a.unwrap(), b.unwrap()), (4, 4));
 
     // The sqlx migrator still knows only the routing migration.
     assert_eq!(db.count("SELECT count(*) FROM _sqlx_migrations").await, 1);
@@ -546,14 +546,15 @@ async fn intel_schema_is_applied_once_and_is_idempotent() {
         .unwrap();
     assert_eq!(
         resend_router::intel::schema::apply(&db.pool).await.unwrap(),
-        3
+        4
     );
 
     db.cleanup().await;
 }
 
 /// Rounds 5 and 6: a database at step 1 (the deployed build) gains steps 2 and 3, which only
-/// add tables.
+/// add tables, and step 4 (alerts by email), which only adds two nullable columns to
+/// `intel_health_alerts`; its rows stay as they were.
 #[tokio::test]
 async fn later_steps_only_add_tables_to_a_step_1_database() {
     let db = TestDb::new().await;
@@ -586,13 +587,34 @@ async fn later_steps_only_add_tables_to_a_step_1_database() {
     .execute(&db.pool)
     .await
     .unwrap();
+    sqlx::query(
+        "INSERT INTO intel_health_alerts (id, sender_domain, day, sends, delivered, hard_bounces, complaints, hard_bounce_rate, complaint_rate, created_at, notified_at) VALUES ($1, 'kept.example', '2026-12-01', 100, 95, 5, 0, 0.05, 0, now(), now())",
+    )
+    .bind(Uuid::new_v4())
+    .execute(&db.pool)
+    .await
+    .unwrap();
     let before = columns(&db).await;
 
     assert_eq!(
         resend_router::intel::schema::apply(&db.pool).await.unwrap(),
-        3
+        4
     );
-    assert_eq!(columns(&db).await, before, "no step 1 table changed");
+    let mut expected = before.clone();
+    expected.extend([
+        "intel_health_alerts.email_attempted_at:timestamp with time zone".to_string(),
+        "intel_health_alerts.emailed_at:timestamp with time zone".to_string(),
+    ]);
+    expected.sort();
+    let mut after = columns(&db).await;
+    after.sort();
+    assert_eq!(after, expected, "only the two alert-email columns are new");
+    assert_eq!(
+        db.count("SELECT count(*) FROM intel_health_alerts WHERE sender_domain = 'kept.example' AND sends = 100 AND notified_at IS NOT NULL AND emailed_at IS NULL AND email_attempted_at IS NULL")
+            .await,
+        1,
+        "the alert row is kept as it was"
+    );
     for table in [
         "intel_forgotten_facts",
         "intel_audit",
@@ -778,7 +800,7 @@ async fn the_schema_step_gives_up_when_another_session_holds_its_lock() {
         schema::apply_within(&db.pool, SchemaLimits::default())
             .await
             .unwrap(),
-        3
+        4
     );
 
     db.cleanup().await;

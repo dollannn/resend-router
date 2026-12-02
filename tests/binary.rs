@@ -460,7 +460,7 @@ async fn an_operator_command_changes_no_schema_without_the_right_key() {
     resend_router::intel::keycheck::verify_or_record(&db.pool, common::HASH_KEY)
         .await
         .unwrap();
-    sqlx::query("DELETE FROM intel_schema_version WHERE version = 3")
+    sqlx::query("DELETE FROM intel_schema_version WHERE version = 4")
         .execute(&db.pool)
         .await
         .unwrap();
@@ -472,7 +472,7 @@ async fn an_operator_command_changes_no_schema_without_the_right_key() {
     assert_eq!(
         db.count("SELECT max(version)::bigint FROM intel_schema_version")
             .await,
-        2,
+        3,
         "no step applied"
     );
     assert_eq!(db.count("SELECT count(*) FROM intel_audit").await, 0);
