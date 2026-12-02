@@ -311,6 +311,7 @@ mod tests {
             from: "Alerts <alerts@stable.se>".to_string(),
             api_key: "re_made_up_0123456789".to_string(),
             api_url: "http://127.0.0.1:9/emails".to_string(),
+            test_marker: None,
         };
         let tagged = |from: &str| {
             format!(

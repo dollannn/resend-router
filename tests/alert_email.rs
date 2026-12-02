@@ -14,16 +14,22 @@ use axum::{
 use common::{AppOptions, ROUTER_SECRET, TestApp, TestDb, intel_config, spawn_app, spawn_capture};
 use resend_router::{
     config::{AlertEmailConfig, Config, IntelConfig},
-    intel::{Intel, dns::MailDns, health},
+    intel::{
+        Intel,
+        dns::MailDns,
+        health::{self, AlertMailState},
+    },
 };
 use serde_json::Value;
 use std::{
     collections::{HashMap, VecDeque},
+    io::Write,
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use time::OffsetDateTime;
 use tokio::{net::TcpListener, task::JoinHandle};
+use tracing_subscriber::fmt::MakeWriter;
 use uuid::Uuid;
 
 const OPERATOR: &str = "made-up-operator@made-up-ops.example";
@@ -161,6 +167,7 @@ fn email_config(api_url: &str) -> AlertEmailConfig {
         from: FROM.to_string(),
         api_key: API_KEY.to_string(),
         api_url: api_url.to_string(),
+        test_marker: None,
     }
 }
 
@@ -817,6 +824,255 @@ async fn the_alert_mail_events_are_kept_but_never_forwarded() {
         6,
         "three events, two destinations each"
     );
+
+    resend.stop();
+    app.cleanup().await;
+}
+
+/// Log lines written while the guard lives, on this test's thread (the app's tasks included:
+/// `#[tokio::test]` runs everything on one thread).
+#[derive(Clone, Default)]
+struct Logs(Arc<Mutex<Vec<u8>>>);
+
+impl Logs {
+    fn capture() -> (Self, tracing::subscriber::DefaultGuard) {
+        let logs = Self::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::TRACE)
+            .with_ansi(false)
+            .with_writer(logs.clone())
+            .finish();
+        (logs, tracing::subscriber::set_default(subscriber))
+    }
+
+    fn text(&self) -> String {
+        String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+    }
+}
+
+impl Write for Logs {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> MakeWriter<'a> for Logs {
+    type Writer = Logs;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        self.clone()
+    }
+}
+
+fn config_with_test(api_url: &str, marker: &str) -> IntelConfig {
+    let mut config = config_with_email(api_url);
+    config.alert_email.as_mut().unwrap().test_marker = Some(marker.to_string());
+    config
+}
+
+async fn test_mail(
+    intel: &Intel,
+    client: &reqwest::Client,
+    state: &mut AlertMailState,
+    at: Instant,
+) {
+    health::run_alert_test(intel, client, state, at)
+        .await
+        .unwrap();
+}
+
+async fn recorded_markers(db: &TestDb) -> i64 {
+    db.count("SELECT count(*) FROM intel_alert_email_tests")
+        .await
+}
+
+#[tokio::test]
+async fn the_test_mail_is_sent_once_per_marker_across_starts() {
+    let resend = MockResend::start(&[]).await;
+    let config = config_with_test(&resend.url, "2026-12-03");
+    let app = app_with(config.clone()).await;
+    let first_start = app.intel.clone().unwrap();
+    let client = client(Duration::from_secs(5));
+    let mut state = AlertMailState::default();
+    let now = Instant::now();
+
+    test_mail(&first_start, &client, &mut state, now).await;
+    let requests = resend.requests();
+    assert_eq!(requests.len(), 1);
+    let request = &requests[0];
+    assert_eq!(
+        request.header("idempotency-key").as_deref(),
+        Some("alert-test-2026-12-03")
+    );
+    assert_eq!(
+        request.header("authorization"),
+        Some(format!("Bearer {API_KEY}"))
+    );
+    assert_eq!(
+        request.body["subject"],
+        "Sending health alerts are set up (test)"
+    );
+    assert_eq!(request.body["from"], FROM);
+    assert_eq!(
+        request.body["to"],
+        serde_json::json!([OPERATOR, SECOND_OPERATOR])
+    );
+    assert_eq!(
+        request.body["tags"],
+        serde_json::json!([{ "name": "resend_router", "value": "sending_health_alert" }])
+    );
+    let text = request.body["text"].as_str().unwrap();
+    assert_eq!(text.lines().count(), 3, "{text}");
+    assert!(text.starts_with("This is a test mail from resend-router"));
+    assert!(text.contains("2026-12-03") && text.contains("above 2%"));
+    assert!(!text.contains('@') && !text.contains("http"), "{text}");
+    assert_eq!(recorded_markers(&app.db).await, 1);
+
+    // Later ticks of the same process: nothing.
+    test_mail(
+        &first_start,
+        &client,
+        &mut state,
+        now + Duration::from_secs(600),
+    )
+    .await;
+    // A second start with the same marker: nothing.
+    let second_start = Intel::new(
+        &config,
+        app.db.intel_pool(2).await,
+        app.dns.clone() as Arc<dyn MailDns>,
+    );
+    test_mail(
+        &second_start,
+        &client,
+        &mut AlertMailState::default(),
+        Instant::now(),
+    )
+    .await;
+    assert_eq!(resend.requests().len(), 1, "sent once");
+
+    // A new marker sends again.
+    let new_marker = config_with_test(&resend.url, "2026-12-04");
+    let third_start = Intel::new(
+        &new_marker,
+        app.db.intel_pool(2).await,
+        app.dns.clone() as Arc<dyn MailDns>,
+    );
+    test_mail(
+        &third_start,
+        &client,
+        &mut AlertMailState::default(),
+        Instant::now(),
+    )
+    .await;
+    let requests = resend.requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(
+        requests[1].header("idempotency-key").as_deref(),
+        Some("alert-test-2026-12-04")
+    );
+    assert_eq!(recorded_markers(&app.db).await, 2);
+
+    second_start.pool.close().await;
+    third_start.pool.close().await;
+    resend.stop();
+    app.cleanup().await;
+}
+
+#[tokio::test]
+async fn no_test_mail_without_the_three_variables() {
+    let resend = MockResend::start(&[]).await;
+    // The marker alone is a configuration problem and changes nothing else.
+    let variables = HashMap::from([
+        (
+            "DATABASE_URL",
+            "postgres://made-up:made-up@127.0.0.1:1/none",
+        ),
+        ("RESEND_WEBHOOK_SECRET", "whsec_bWFkZS11cC1rZXk="),
+        ("ROUTER_SIGNING_SECRET", ROUTER_SECRET),
+        (
+            "DESTINATIONS_JSON",
+            r#"[{"name":"main","url":"https://made-up.example/hook","from_domains":["made-up.example"]}]"#,
+        ),
+        ("INTEL_HASH_KEY", "made-up-intel-hash-key-0123456789abcdef"),
+        ("ALERT_EMAIL_TEST", "2026-12-03"),
+    ]);
+    let (config, problems) =
+        Config::from_lookup(&|key| variables.get(key).map(ToString::to_string))
+            .expect("the router still starts");
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    assert_eq!(problems[0].variable, "ALERT_EMAIL_TEST");
+    assert!(config.intel.unwrap().alert_email.is_none());
+
+    let app = app_with(intel_config()).await;
+    let intel = app.intel.clone().unwrap();
+    test_mail(
+        &intel,
+        &client(Duration::from_secs(5)),
+        &mut AlertMailState::default(),
+        Instant::now(),
+    )
+    .await;
+    assert_eq!(resend.requests().len(), 0);
+    assert_eq!(recorded_markers(&app.db).await, 0);
+
+    resend.stop();
+    app.cleanup().await;
+}
+
+#[tokio::test]
+async fn a_refused_test_mail_warns_records_nothing_and_gives_up_after_five_retries() {
+    let resend = MockResend::start(&[]).await;
+    // A revoked key: the mock answers 401.
+    let mut config = config_with_test(&resend.url, "2026-12-03");
+    let revoked = "re_made_up_revoked_key_0123456789";
+    config.alert_email.as_mut().unwrap().api_key = revoked.to_string();
+    let (logs, _guard) = Logs::capture();
+    let app = app_with(config).await;
+    let intel = app.intel.clone().unwrap();
+    let client = client(Duration::from_secs(5));
+    let mut state = AlertMailState::default();
+    let start = Instant::now();
+
+    test_mail(&intel, &client, &mut state, start).await;
+    assert_eq!(resend.requests().len(), 1);
+    assert_eq!(recorded_markers(&app.db).await, 0, "no record");
+    let text = logs.text();
+    let warn = text
+        .lines()
+        .find(|line| line.contains("alert test email failed"))
+        .expect("the warn");
+    assert!(
+        warn.contains("WARN") && warn.contains("status=401"),
+        "{warn}"
+    );
+    assert!(warn.contains("refused: key or sender"), "{warn}");
+
+    // Not before the 4-minute schedule; then at most 5 retries.
+    test_mail(&intel, &client, &mut state, start + Duration::from_secs(60)).await;
+    assert_eq!(resend.requests().len(), 1);
+    for retry in 1..=7 {
+        test_mail(
+            &intel,
+            &client,
+            &mut state,
+            start + Duration::from_secs(300 * retry),
+        )
+        .await;
+    }
+    assert_eq!(resend.requests().len(), 6, "one try and five retries");
+    assert_eq!(recorded_markers(&app.db).await, 0);
+    let text = logs.text();
+    assert_eq!(text.matches("alert test email failed").count(), 6);
+    assert_eq!(text.matches("alert test email given up").count(), 1);
+    for secret in [revoked, OPERATOR, SECOND_OPERATOR, "made-up-alerts"] {
+        assert!(!text.contains(secret), "the log shows {secret}");
+    }
 
     resend.stop();
     app.cleanup().await;

@@ -64,7 +64,12 @@ pub struct AlertEmailConfig {
     pub api_key: String,
     /// [`RESEND_EMAILS_URL`]; tests point it at a mock.
     pub api_url: String,
+    /// `ALERT_EMAIL_TEST`: a marker; one test mail is sent for each marker not yet recorded.
+    pub test_marker: Option<String>,
 }
+
+/// The longest `ALERT_EMAIL_TEST` marker.
+pub const MAX_ALERT_TEST_MARKER_LEN: usize = 40;
 
 impl std::fmt::Debug for AlertEmailConfig {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -74,6 +79,7 @@ impl std::fmt::Debug for AlertEmailConfig {
             .field("from", &"<redacted>")
             .field("api_key", &"<redacted>")
             .field("api_url", &self.api_url)
+            .field("test_marker", &self.test_marker)
             .finish()
     }
 }
@@ -469,6 +475,7 @@ fn parse_intel_config(vars: Lookup<'_>, problems: &mut Vec<ConfigProblem>) -> Op
     let clients_raw = optional_env(vars, "INTEL_CLIENTS_JSON");
     let alert_raw = optional_env(vars, "ALERT_WEBHOOK_URL");
     let alert_email_raw = ALERT_EMAIL_VARIABLES.map(|variable| optional_env(vars, variable));
+    let alert_test_raw = optional_env(vars, "ALERT_EMAIL_TEST");
 
     let off_without_key = |problems: &mut Vec<ConfigProblem>| {
         if clients_raw.is_some() {
@@ -493,6 +500,13 @@ fn parse_intel_config(vars: Lookup<'_>, problems: &mut Vec<ConfigProblem>) -> Op
                     "is set but INTEL_HASH_KEY is not usable; ignored",
                 );
             }
+        }
+        if alert_test_raw.is_some() {
+            problem(
+                problems,
+                "ALERT_EMAIL_TEST",
+                "is set but INTEL_HASH_KEY is not usable; ignored",
+            );
         }
     };
 
@@ -551,7 +565,29 @@ fn parse_intel_config(vars: Lookup<'_>, problems: &mut Vec<ConfigProblem>) -> Op
         }
         None => None,
     };
-    let alert_email = parse_alert_email(&alert_email_raw, problems);
+    let mut alert_email = parse_alert_email(&alert_email_raw, problems);
+    let test_marker = match alert_test_raw.as_deref().map(parse_alert_test_marker) {
+        None => None,
+        Some(Ok(marker)) => Some(marker),
+        Some(Err(message)) => {
+            problem(
+                problems,
+                "ALERT_EMAIL_TEST",
+                &format!("{message}; no test mail is sent"),
+            );
+            None
+        }
+    };
+    match (&mut alert_email, test_marker) {
+        (Some(email), marker) => email.test_marker = marker,
+        // A partial or wrong set already has its own problem.
+        (None, Some(_)) if alert_email_raw.iter().all(Option::is_none) => problem(
+            problems,
+            "ALERT_EMAIL_TEST",
+            "is set but ALERT_EMAIL_TO, ALERT_EMAIL_FROM and ALERT_RESEND_API_KEY are not; no test mail is sent",
+        ),
+        (None, _) => {}
+    }
 
     Some(IntelConfig {
         hash_key: hash_key.into_bytes(),
@@ -634,7 +670,24 @@ fn parse_alert_email(
         from: from.ok()?,
         api_key: api_key.ok()?,
         api_url: RESEND_EMAILS_URL.to_string(),
+        test_marker: None,
     })
+}
+
+/// `ALERT_EMAIL_TEST`: trimmed; ASCII letters, digits, `-` and `.`, 1 to 40 characters.
+pub fn parse_alert_test_marker(raw: &str) -> Result<String, String> {
+    let marker = raw.trim();
+    let valid = (1..=MAX_ALERT_TEST_MARKER_LEN).contains(&marker.len())
+        && marker
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'.');
+    if valid {
+        Ok(marker.to_string())
+    } else {
+        Err(format!(
+            "may hold only letters, digits, - and ., at most {MAX_ALERT_TEST_MARKER_LEN} characters"
+        ))
+    }
 }
 
 /// `ALERT_EMAIL_TO`: plain addresses separated by commas (empty entries are skipped).
@@ -1002,8 +1055,8 @@ fn parse_destinations(
 #[cfg(test)]
 mod tests {
     use super::{
-        DestinationConfig, parse_alert_recipients, parse_alert_sender, parse_intel_clients,
-        parse_resend_api_key,
+        DestinationConfig, parse_alert_recipients, parse_alert_sender, parse_alert_test_marker,
+        parse_intel_clients, parse_resend_api_key,
     };
 
     #[test]
@@ -1059,6 +1112,16 @@ mod tests {
             parse_resend_api_key(" re_123456789abc\n").unwrap(),
             "re_123456789abc"
         );
+        assert_eq!(
+            parse_alert_test_marker(" 2026-12-03\n").unwrap(),
+            "2026-12-03"
+        );
+        assert_eq!(parse_alert_test_marker("v1.setup-B").unwrap(), "v1.setup-B");
+        assert!(parse_alert_test_marker(&"a".repeat(40)).is_ok());
+        for wrong in ["", "a".repeat(41).as_str(), "2026 12 03", "x_y", "é", "a/b"] {
+            assert!(parse_alert_test_marker(wrong).is_err(), "{wrong}");
+        }
+
         for wrong in [
             "re_",
             "re_short",

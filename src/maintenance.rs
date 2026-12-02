@@ -46,6 +46,7 @@ pub async fn run(
     let mut backfilled = false;
     let mut last_retention: Option<Instant> = None;
     let mut last_intel_prune: Option<Instant> = None;
+    let mut alert_mail = health::AlertMailState::default();
     let retention_from = Instant::now() + RETENTION_START_DELAY;
 
     loop {
@@ -69,6 +70,14 @@ pub async fn run(
             {
                 Ok(raised) => tracing::debug!(raised, "sending health check finished"),
                 Err(error) => tracing::error!(%error, "sending health check failed"),
+            }
+
+            // ALERT_EMAIL_TEST: one test mail per marker, from the first tick on.
+            if let Err(error) =
+                health::run_alert_test(intel, &client, &mut alert_mail, Instant::now().into_std())
+                    .await
+            {
+                tracing::warn!(%error, "alert test email could not be handled; will retry");
             }
 
             // Learned states end when their bounces leave the window, or when a blocked

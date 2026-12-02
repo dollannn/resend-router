@@ -23,8 +23,12 @@ pub const COMPLAINT_RATE_ALERT: f64 = 0.0005;
 pub const ALERT_WINDOW_DAYS: i64 = 7;
 /// `x-resend-router-destination` of an alert POST.
 pub const ALERT_DESTINATION: &str = "sending-health-alert";
-/// An unconfirmed alert POST or alert mail is tried again after this long.
+/// An unconfirmed alert POST, alert mail or test mail is tried again after this long.
 const ALERT_RETRY_AFTER_MINUTES: i64 = 4;
+/// A failed test mail is retried at most this many times, then given up until a restart.
+pub const TEST_MAIL_RETRIES: u32 = 5;
+/// Subject of the `ALERT_EMAIL_TEST` mail.
+pub const TEST_MAIL_SUBJECT: &str = "Sending health alerts are set up (test)";
 /// The tag on the router's own alert mails; see [`crate::alert_mail`] for how their events are
 /// told apart (the tag alone is not enough).
 pub use crate::alert_mail::ALERT_EMAIL_TAG;
@@ -450,7 +454,8 @@ async fn email_pending(
 
     for alert in pending {
         // Never the API key, the recipients or Resend's answer: the status only.
-        match send_alert_email(client, email, &alert).await {
+        let mail = AlertMail::new(&alert);
+        match send_mail(client, email, &alert.id.to_string(), &mail).await {
             Ok(status) if status.is_success() => {
                 sqlx::query("UPDATE intel_health_alerts SET emailed_at = now() WHERE id = $1")
                     .bind(alert.id)
@@ -481,12 +486,126 @@ async fn email_pending(
     Ok(())
 }
 
-async fn send_alert_email(
+/// What the maintenance task keeps between its ticks for alert mail.
+#[derive(Debug, Default)]
+pub struct AlertMailState {
+    test: TestMailState,
+}
+
+#[derive(Debug, Default)]
+struct TestMailState {
+    /// Sent, found recorded, or given up: nothing more until a restart.
+    finished: bool,
+    failures: u32,
+    last_attempt: Option<std::time::Instant>,
+}
+
+/// The `ALERT_EMAIL_TEST` mail, from the maintenance task (never at start-up): when alert email
+/// and a marker are configured and the marker is not recorded, sends one test mail through the
+/// alerts' own path (client, time-out, tag), with `Idempotency-Key` = `alert-test-<marker>`.
+/// A 2xx records the marker, so it is never sent again, across restarts. A failure is one
+/// `warn` and is retried every `ALERT_RETRY_AFTER_MINUTES`, at most `TEST_MAIL_RETRIES`
+/// times; then it is given up (until a restart) with one more `warn`. `now` is the caller's
+/// clock, so tests can move it.
+pub async fn run_alert_test(
+    intel: &Intel,
+    client: &reqwest::Client,
+    state: &mut AlertMailState,
+    now: std::time::Instant,
+) -> AppResult<()> {
+    let test = &mut state.test;
+    let (Some(email), false) = (&intel.alert_email, test.finished) else {
+        return Ok(());
+    };
+    let Some(marker) = &email.test_marker else {
+        return Ok(());
+    };
+    let retry_after = std::time::Duration::from_secs(ALERT_RETRY_AFTER_MINUTES as u64 * 60);
+    if test
+        .last_attempt
+        .is_some_and(|at| now.saturating_duration_since(at) < retry_after)
+    {
+        return Ok(());
+    }
+
+    let recorded = sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS (SELECT 1 FROM intel_alert_email_tests WHERE marker = $1)",
+    )
+    .bind(marker)
+    .fetch_one(&intel.pool)
+    .await?;
+    if recorded {
+        tracing::debug!(marker, "alert test email already sent for this marker");
+        test.finished = true;
+        return Ok(());
+    }
+
+    test.last_attempt = Some(now);
+    let mail = AlertMail::test(marker);
+    let key = format!("alert-test-{marker}");
+    let failure = match send_mail(client, email, &key, &mail).await {
+        Ok(status) if status.is_success() => {
+            sqlx::query(
+                "INSERT INTO intel_alert_email_tests (marker, sent_at) VALUES ($1, now()) ON CONFLICT (marker) DO NOTHING",
+            )
+            .bind(marker)
+            .execute(&intel.pool)
+            .await?;
+            test.finished = true;
+            tracing::info!(marker, "alert test email sent");
+            return Ok(());
+        }
+        Ok(status) => (Some(status.as_u16()), status_category(status)),
+        Err(error) => (None, error_category(&error)),
+    };
+
+    test.failures += 1;
+    let (status, category) = failure;
+    tracing::warn!(
+        marker,
+        status,
+        category,
+        attempt = test.failures,
+        "alert test email failed; will retry"
+    );
+    if test.failures > TEST_MAIL_RETRIES {
+        test.finished = true;
+        tracing::warn!(
+            marker,
+            attempts = test.failures,
+            "alert test email given up; check ALERT_RESEND_API_KEY and that ALERT_EMAIL_FROM's domain is verified at Resend, then restart"
+        );
+    }
+    Ok(())
+}
+
+fn status_category(status: reqwest::StatusCode) -> &'static str {
+    match status.as_u16() {
+        401 | 403 => "refused: key or sender",
+        429 => "rate limited",
+        400..=499 => "refused",
+        500..=599 => "Resend error",
+        _ => "unexpected status",
+    }
+}
+
+fn error_category(error: &reqwest::Error) -> &'static str {
+    if error.is_timeout() {
+        "time-out"
+    } else if error.is_connect() {
+        "connection failed"
+    } else {
+        "request failed"
+    }
+}
+
+/// Sends one mail through Resend's API: the alerts and the test mail share this path.
+async fn send_mail(
     client: &reqwest::Client,
     email: &AlertEmailConfig,
-    alert: &AlertRow,
+    idempotency_key: &str,
+    mail: &AlertMail,
 ) -> Result<reqwest::StatusCode, reqwest::Error> {
-    let mail = AlertMail::new(alert);
     let (tag_name, tag_value) = ALERT_EMAIL_TAG;
     let body = serde_json::to_vec(&serde_json::json!({
         "from": email.from,
@@ -503,7 +622,7 @@ async fn send_alert_email(
         .bearer_auth(&email.api_key)
         .header(reqwest::header::CONTENT_TYPE, "application/json")
         .header(reqwest::header::USER_AGENT, USER_AGENT)
-        .header("Idempotency-Key", alert.id.to_string())
+        .header("Idempotency-Key", idempotency_key)
         .body(body)
         .send()
         .await?;
@@ -565,6 +684,21 @@ impl AlertMail {
         );
 
         Self { subject, text }
+    }
+
+    /// The `ALERT_EMAIL_TEST` mail: three lines, no address.
+    fn test(marker: &str) -> Self {
+        let text = format!(
+            "This is a test mail from resend-router: sending-health alerts by email are set up (marker {marker}).\n\
+             A real alert names a sender domain whose {ALERT_WINDOW_DAYS}-day hard-bounce rate is above {hard} or complaint rate above {complaint}, with its sends, hard bounces, complaints and rates.\n\
+             There is at most one alert per sender domain and UTC day; this test is sent once per marker.\n",
+            hard = percent(HARD_BOUNCE_RATE_ALERT),
+            complaint = percent(COMPLAINT_RATE_ALERT),
+        );
+        Self {
+            subject: TEST_MAIL_SUBJECT.to_string(),
+            text,
+        }
     }
 }
 

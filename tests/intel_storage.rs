@@ -553,7 +553,7 @@ async fn intel_schema_is_applied_once_and_is_idempotent() {
 }
 
 /// Rounds 5 and 6: a database at step 1 (the deployed build) gains steps 2 and 3, which only
-/// add tables, and step 4 (alerts by email), which only adds two nullable columns to
+/// add tables, and step 4 (alerts by email), which adds a table and two nullable columns to
 /// `intel_health_alerts`; its rows stay as they were.
 #[tokio::test]
 async fn later_steps_only_add_tables_to_a_step_1_database() {
@@ -566,7 +566,7 @@ async fn later_steps_only_add_tables_to_a_step_1_database() {
                 SELECT table_name || '.' || column_name || ':' || data_type
                 FROM information_schema.columns
                 WHERE table_schema = current_schema() AND table_name LIKE 'intel%'
-                  AND table_name NOT IN ('intel_forgotten_facts', 'intel_audit', 'intel_key_check', 'intel_dns_refresh')
+                  AND table_name NOT IN ('intel_forgotten_facts', 'intel_audit', 'intel_key_check', 'intel_dns_refresh', 'intel_alert_email_tests')
                 ORDER BY 1
                 "#,
             )
@@ -620,6 +620,7 @@ async fn later_steps_only_add_tables_to_a_step_1_database() {
         "intel_audit",
         "intel_key_check",
         "intel_dns_refresh",
+        "intel_alert_email_tests",
     ] {
         assert_eq!(
             db.count(&format!(

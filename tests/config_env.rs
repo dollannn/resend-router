@@ -20,13 +20,14 @@ const REQUIRED: [(&str, &str); 4] = [
         r#"[{"name":"main","url":"https://made-up.example/hook","from_domains":["made-up.example"]}]"#,
     ),
 ];
-const OPTIONAL: [&str; 10] = [
+const OPTIONAL: [&str; 11] = [
     "INTEL_HASH_KEY",
     "INTEL_CLIENTS_JSON",
     "ALERT_WEBHOOK_URL",
     "ALERT_EMAIL_TO",
     "ALERT_EMAIL_FROM",
     "ALERT_RESEND_API_KEY",
+    "ALERT_EMAIL_TEST",
     "INTEL_CHECK_RATE_LIMIT_PER_MINUTE",
     "INTEL_DATABASE_MAX_CONNECTIONS",
     "EVENT_RETENTION_DAYS",
@@ -60,6 +61,7 @@ enum Expect {
     IntelOnWithoutClients,
     IntelOnWithoutAlerts,
     IntelOnWithoutAlertEmail,
+    AlertEmailWithoutTest,
     RetentionOff,
     RateLimitDefault,
     PoolDefault,
@@ -81,6 +83,7 @@ fn optional_variables_never_stop_startup() {
         ("ALERT_EMAIL_TO", EMAIL_TO),
         ("ALERT_EMAIL_FROM", EMAIL_FROM),
         ("ALERT_RESEND_API_KEY", RESEND_KEY),
+        ("ALERT_EMAIL_TEST", " 2026-12-03 "),
         ("EVENT_RETENTION_DAYS", "30"),
     ]);
     assert!(problems.is_empty(), "{problems:?}");
@@ -101,6 +104,7 @@ fn optional_variables_never_stop_startup() {
     );
     assert_eq!(email.api_key, RESEND_KEY);
     assert_eq!(email.api_url, "https://api.resend.com/emails");
+    assert_eq!(email.test_marker.as_deref(), Some("2026-12-03"));
     assert_eq!(config.event_retention_days, Some(30));
     let debug = format!("{config:?}");
     for secret in [
@@ -256,6 +260,28 @@ fn optional_variables_never_stop_startup() {
             "ALERT_RESEND_API_KEY",
             Expect::IntelOff,
         ),
+        // The test-mail marker: checked, and useless without the three.
+        (
+            vec![
+                ("INTEL_HASH_KEY", KEY),
+                ("ALERT_EMAIL_TO", EMAIL_TO),
+                ("ALERT_EMAIL_FROM", EMAIL_FROM),
+                ("ALERT_RESEND_API_KEY", RESEND_KEY),
+                ("ALERT_EMAIL_TEST", "made up/2026"),
+            ],
+            "ALERT_EMAIL_TEST",
+            Expect::AlertEmailWithoutTest,
+        ),
+        (
+            vec![("INTEL_HASH_KEY", KEY), ("ALERT_EMAIL_TEST", "2026-12-03")],
+            "ALERT_EMAIL_TEST",
+            Expect::IntelOnWithoutAlertEmail,
+        ),
+        (
+            vec![("ALERT_EMAIL_TEST", "2026-12-03")],
+            "ALERT_EMAIL_TEST",
+            Expect::IntelOff,
+        ),
         (
             vec![("EVENT_RETENTION_DAYS", "thirty-made-up")],
             "EVENT_RETENTION_DAYS",
@@ -312,6 +338,10 @@ fn optional_variables_never_stop_startup() {
             }
             Expect::IntelOnWithoutAlertEmail => {
                 assert!(config.intel.as_ref().unwrap().alert_email.is_none())
+            }
+            Expect::AlertEmailWithoutTest => {
+                let email = config.intel.as_ref().unwrap().alert_email.as_ref().unwrap();
+                assert!(email.test_marker.is_none())
             }
             Expect::RetentionOff => assert!(config.event_retention_days.is_none()),
             Expect::RateLimitDefault => assert_eq!(
