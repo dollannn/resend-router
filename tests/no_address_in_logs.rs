@@ -191,6 +191,7 @@ async fn logs_never_contain_the_address() {
         &client,
         &mut health::AlertMailState::default(),
         std::time::Instant::now(),
+        &shutdown,
     )
     .await
     .unwrap();

@@ -84,9 +84,14 @@ pub async fn run(
             }
 
             // ALERT_EMAIL_TEST: one test mail per marker, from the first tick on.
-            if let Err(error) =
-                health::run_alert_test(intel, &client, &mut alert_mail, Instant::now().into_std())
-                    .await
+            if let Err(error) = health::run_alert_test(
+                intel,
+                &client,
+                &mut alert_mail,
+                Instant::now().into_std(),
+                &shutdown,
+            )
+            .await
             {
                 tracing::warn!(%error, "alert test email could not be handled; will retry");
             }

@@ -243,8 +243,8 @@ async fn route_webhook(
 
 /// The router's own alert mail: stored as received (raw body included, so deduplicated and
 /// deleted with event retention like any other event) with no delivery, never forwarded. A
-/// bounce or complaint logs one `warn` with a fixed message and the tag only, so a dead
-/// operator address is noticed without logging it.
+/// bounce, suppression or complaint logs one `warn` with a fixed message and the tag only, so a
+/// dead operator address is noticed without logging it.
 async fn keep_alert_mail_event(
     state: &AppState,
     headers: &HeaderMap,
@@ -265,7 +265,8 @@ async fn keep_alert_mail_event(
             "kept the router's own alert mail event; it is not forwarded"
         );
         match event.event_type.as_deref() {
-            Some("email.bounced") => tracing::warn!(
+            // A suppression is what later alert mails to a hard-bounced address come back as.
+            Some("email.bounced" | "email.suppressed") => tracing::warn!(
                 tag,
                 "the router's alert mail bounced: an ALERT_EMAIL_TO address may not receive alerts"
             ),

@@ -547,13 +547,15 @@ struct TestMailState {
 /// alerts' own path (client, time-out, tag), with `Idempotency-Key` = `alert-test-<marker>`.
 /// A 2xx records the marker, so it is never sent again, across restarts. A failure is one
 /// `warn` and is retried every `ALERT_RETRY_AFTER_MINUTES`, at most `TEST_MAIL_RETRIES`
-/// times; then it is given up (until a restart) with one more `warn`. `now` is the caller's
-/// clock, so tests can move it.
+/// times; then it is given up (until a restart) with one more `warn`. Nothing is sent once
+/// `shutdown` is set (the next start sends it). `now` is the caller's clock, so tests can
+/// move it.
 pub async fn run_alert_test(
     intel: &Intel,
     client: &reqwest::Client,
     state: &mut AlertMailState,
     now: std::time::Instant,
+    shutdown: &watch::Receiver<bool>,
 ) -> AppResult<()> {
     let test = &mut state.test;
     let (Some(email), false) = (&intel.alert_email, test.finished) else {
@@ -582,6 +584,10 @@ pub async fn run_alert_test(
         return Ok(());
     }
 
+    // A send may take the client's whole time-out; not while shutting down.
+    if *shutdown.borrow() {
+        return Ok(());
+    }
     test.last_attempt = Some(now);
     let mail = AlertMail::test(marker);
     let key = format!("alert-test-{marker}");

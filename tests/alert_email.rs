@@ -720,7 +720,8 @@ async fn test_mail(
     state: &mut AlertMailState,
     at: Instant,
 ) {
-    health::run_alert_test(intel, client, state, at)
+    let (_keep, shutdown) = tokio::sync::watch::channel(false);
+    health::run_alert_test(intel, client, state, at, &shutdown)
         .await
         .unwrap();
 }
@@ -739,6 +740,14 @@ async fn the_test_mail_is_sent_once_per_marker_across_starts() {
     let client = client(Duration::from_secs(5));
     let mut state = AlertMailState::default();
     let now = Instant::now();
+
+    // Not while shutting down: nothing is sent, nothing counts as an attempt.
+    let (_stop, shutting_down) = tokio::sync::watch::channel(true);
+    health::run_alert_test(&first_start, &client, &mut state, now, &shutting_down)
+        .await
+        .unwrap();
+    assert_eq!(resend.requests().len(), 0, "no test mail during shutdown");
+    assert_eq!(recorded_markers(&app.db).await, 0);
 
     test_mail(&first_start, &client, &mut state, now).await;
     let requests = resend.requests();
@@ -1073,6 +1082,50 @@ async fn a_shutdown_stops_the_mail_loop_between_sends() {
     check(&intel, &client).await;
     assert_eq!(resend.requests().len(), 2);
     assert_eq!(emailed(&app.db).await, 2);
+
+    resend.stop();
+    app.cleanup().await;
+}
+
+/// The alert mail's `email.suppressed` (what later alert mails to a hard-bounced address come
+/// back as) gets the same fixed `warn` as a bounce, with the tag only; it is kept, not
+/// forwarded.
+#[tokio::test]
+async fn the_alert_mail_suppressed_event_warns_like_a_bounce() {
+    let resend = MockResend::start(&[]).await;
+    let (logs, _guard) = Logs::capture();
+    let app = app_with(config_with_email(&resend.url)).await;
+
+    let status = app
+        .post_webhook(
+            "msg_own_alert_suppressed",
+            &tagged("email.suppressed", FROM, OPERATOR, None),
+        )
+        .await;
+    assert_eq!(status.as_u16(), 202);
+    let text = logs.text();
+    let warns = text
+        .lines()
+        .filter(|line| {
+            line.contains(
+                "the router's alert mail bounced: an ALERT_EMAIL_TO address may not receive alerts",
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(warns.len(), 1, "{text}");
+    assert!(warns[0].contains("WARN"), "{}", warns[0]);
+    assert!(
+        warns[0].contains("tag=resend_router=sending_health_alert")
+            || warns[0].contains("tag=\"resend_router=sending_health_alert\""),
+        "{}",
+        warns[0]
+    );
+    for address in [OPERATOR, "made-up-alerts"] {
+        assert!(!text.contains(address), "the log shows {address}");
+    }
+    assert_eq!(app.db.count("SELECT count(*) FROM webhook_events").await, 1);
+    assert_eq!(app.db.count("SELECT count(*) FROM delivery_jobs").await, 0);
+    assert_eq!(app.db.count("SELECT count(*) FROM intel_facts").await, 0);
 
     resend.stop();
     app.cleanup().await;

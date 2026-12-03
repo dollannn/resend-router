@@ -3,7 +3,8 @@
 //! Its events come back through the webhook like any other mail's. An event counts as the
 //! router's own only when all of these hold: alert email is configured, `data.tags` holds
 //! [`ALERT_EMAIL_TAG`], `data.from` is the configured From address (the address part, ignoring
-//! case), and every recipient is in `ALERT_EMAIL_TO` (at least one, and no `cc` or `bcc`). The
+//! case), and every recipient is in `ALERT_EMAIL_TO` (at least one, and none in any `cc` or
+//! `bcc` the event shows; the webhook body normally carries neither). The
 //! tag alone proves nothing: any product can set it. Anything else is an ordinary event:
 //! recorded, counted and routed.
 
@@ -45,6 +46,8 @@ pub fn is_own_alert_mail(alert_email: Option<&AlertEmailConfig>, payload: &Value
         }
         _ => false,
     };
+    // Any cc or bcc the event shows makes it someone else's mail (the alert mail has none).
+    // The webhook body normally carries neither, so this rarely has anything to check.
     let no_copies = ["cc", "bcc"].iter().all(|field| match data.get(field) {
         None | Some(Value::Null) => true,
         Some(Value::Array(copies)) => copies.is_empty(),
