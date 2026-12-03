@@ -352,10 +352,11 @@ async fn alert_is_raised_once_per_domain_and_day_and_posted_signed() {
 
     let client = reqwest::Client::new();
     let now = OffsetDateTime::now_utc();
-    let first = health::run_alert_check(&intel, &client, ROUTER_SECRET, now)
+    let (_keep, shutdown) = watch::channel(false);
+    let first = health::run_alert_check(&intel, &client, ROUTER_SECRET, now, &shutdown)
         .await
         .unwrap();
-    let second = health::run_alert_check(&intel, &client, ROUTER_SECRET, now)
+    let second = health::run_alert_check(&intel, &client, ROUTER_SECRET, now, &shutdown)
         .await
         .unwrap();
     assert_eq!((first, second), (2, 0));

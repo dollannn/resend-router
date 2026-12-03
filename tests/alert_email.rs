@@ -4,14 +4,11 @@
 
 mod common;
 
-use axum::{
-    Router,
-    body::Bytes,
-    extract::State,
-    http::{HeaderMap, StatusCode},
-    routing::post,
+use common::{
+    ALERT_API_KEY, ALERT_FROM, ALERT_OPERATOR, ALERT_SECOND_OPERATOR, AppOptions, MockResend,
+    ROUTER_SECRET, Step, TestApp, TestDb, intel_config, retry_is_due, seed_today, spawn_app,
+    spawn_capture,
 };
-use common::{AppOptions, ROUTER_SECRET, TestApp, TestDb, intel_config, spawn_app, spawn_capture};
 use resend_router::{
     config::{AlertEmailConfig, Config, IntelConfig},
     intel::{
@@ -22,144 +19,19 @@ use resend_router::{
 };
 use serde_json::Value;
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::HashMap,
     io::Write,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 use time::OffsetDateTime;
-use tokio::{net::TcpListener, task::JoinHandle};
 use tracing_subscriber::fmt::MakeWriter;
 use uuid::Uuid;
 
-const OPERATOR: &str = "made-up-operator@made-up-ops.example";
-const SECOND_OPERATOR: &str = "made-up-oncall@made-up-ops.example";
-const FROM: &str = "Made-up Router <made-up-alerts@alerts.example>";
-const API_KEY: &str = "re_made_up_test_key_0123456789";
-
-/// What the mock does with the next new mail (a request whose key it has not seen).
-#[derive(Debug, Clone, Copy)]
-enum Step {
-    /// Answers this status; a 2xx sends the mail.
-    Status(u16),
-    /// Sends the mail but answers only after this long (past the client's time-out).
-    SendThenStall(Duration),
-}
-
-#[derive(Debug, Clone)]
-struct Request {
-    headers: HeaderMap,
-    body: Value,
-}
-
-impl Request {
-    fn header(&self, name: &str) -> Option<String> {
-        self.headers
-            .get(name)
-            .map(|value| value.to_str().unwrap().to_string())
-    }
-}
-
-#[derive(Default)]
-struct MockState {
-    requests: Vec<Request>,
-    script: VecDeque<Step>,
-    /// Idempotency key -> the body of the mail sent under it.
-    sent: HashMap<String, Value>,
-}
-
-struct MockResend {
-    url: String,
-    state: Arc<Mutex<MockState>>,
-    server: JoinHandle<()>,
-}
-
-impl MockResend {
-    async fn start(script: &[Step]) -> Self {
-        async fn emails(
-            State(state): State<Arc<Mutex<MockState>>>,
-            headers: HeaderMap,
-            body: Bytes,
-        ) -> (StatusCode, String) {
-            let body = serde_json::from_slice::<Value>(&body).unwrap_or(Value::Null);
-            let key = headers
-                .get("idempotency-key")
-                .and_then(|value| value.to_str().ok())
-                .map(ToString::to_string);
-            let step = {
-                let mut state = state.lock().unwrap();
-                state.requests.push(Request {
-                    headers: headers.clone(),
-                    body: body.clone(),
-                });
-                if headers
-                    .get("authorization")
-                    .and_then(|value| value.to_str().ok())
-                    != Some(format!("Bearer {API_KEY}").as_str())
-                {
-                    return (StatusCode::UNAUTHORIZED, "{}".to_string());
-                }
-                if let Some(key) = &key
-                    && let Some(first) = state.sent.get(key)
-                {
-                    // Resend answers a repeated key with the first result, or 409 when the
-                    // body differs.
-                    return if *first == body {
-                        (StatusCode::OK, format!(r#"{{"id":"{key}"}}"#))
-                    } else {
-                        (StatusCode::CONFLICT, "{}".to_string())
-                    };
-                }
-                let step = state.script.pop_front().unwrap_or(Step::Status(200));
-                let sends = match step {
-                    Step::Status(status) => (200..300).contains(&status),
-                    Step::SendThenStall(_) => true,
-                };
-                if sends {
-                    let key = key.clone().unwrap_or_else(|| Uuid::new_v4().to_string());
-                    state.sent.insert(key, body);
-                }
-                step
-            };
-            match step {
-                Step::Status(status) => (
-                    StatusCode::from_u16(status).unwrap(),
-                    r#"{"id":"made-up-email-id"}"#.to_string(),
-                ),
-                Step::SendThenStall(stall) => {
-                    tokio::time::sleep(stall).await;
-                    (StatusCode::OK, r#"{"id":"made-up-email-id"}"#.to_string())
-                }
-            }
-        }
-
-        let state = Arc::new(Mutex::new(MockState {
-            script: script.iter().copied().collect(),
-            ..MockState::default()
-        }));
-        let router = Router::new()
-            .route("/emails", post(emails))
-            .with_state(Arc::clone(&state));
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}/emails", listener.local_addr().unwrap());
-        let server = tokio::spawn(async move {
-            axum::serve(listener, router).await.unwrap();
-        });
-        Self { url, state, server }
-    }
-
-    fn requests(&self) -> Vec<Request> {
-        self.state.lock().unwrap().requests.clone()
-    }
-
-    fn sent(&self) -> HashMap<String, Value> {
-        self.state.lock().unwrap().sent.clone()
-    }
-
-    fn stop(self) {
-        self.server.abort();
-    }
-}
+const OPERATOR: &str = ALERT_OPERATOR;
+const SECOND_OPERATOR: &str = ALERT_SECOND_OPERATOR;
+const FROM: &str = ALERT_FROM;
+const API_KEY: &str = ALERT_API_KEY;
 
 fn email_config(api_url: &str) -> AlertEmailConfig {
     AlertEmailConfig {
@@ -194,50 +66,17 @@ fn client(timeout: Duration) -> reqwest::Client {
         .unwrap()
 }
 
-/// Adds to today's sender numbers (the recorder may have written the row already).
-async fn seed_today(
-    db: &TestDb,
-    domain: &str,
-    sent: i64,
-    delivered: i64,
-    hard: i64,
-    complaints: i64,
-) {
-    sqlx::query(
-        r#"
-        INSERT INTO intel_sender_daily (sender_domain, day, sent, delivered, hard_bounces, complaints)
-        VALUES ($1, (now() AT TIME ZONE 'utc')::date, $2, $3, $4, $5)
-        ON CONFLICT (sender_domain, day) DO UPDATE SET
-            sent = intel_sender_daily.sent + EXCLUDED.sent,
-            delivered = intel_sender_daily.delivered + EXCLUDED.delivered,
-            hard_bounces = intel_sender_daily.hard_bounces + EXCLUDED.hard_bounces,
-            complaints = intel_sender_daily.complaints + EXCLUDED.complaints
-        "#,
-    )
-    .bind(domain)
-    .bind(sent)
-    .bind(delivered)
-    .bind(hard)
-    .bind(complaints)
-    .execute(&db.pool)
-    .await
-    .unwrap();
-}
-
 async fn check(intel: &Intel, client: &reqwest::Client) -> usize {
-    health::run_alert_check(intel, client, ROUTER_SECRET, OffsetDateTime::now_utc())
-        .await
-        .unwrap()
-}
-
-/// As if `ALERT_RETRY_AFTER_MINUTES` had passed since the last attempt.
-async fn retry_is_due(db: &TestDb) {
-    sqlx::query(
-        "UPDATE intel_health_alerts SET email_attempted_at = email_attempted_at - interval '5 minutes', notify_attempted_at = notify_attempted_at - interval '5 minutes'",
+    let (_keep, shutdown) = tokio::sync::watch::channel(false);
+    health::run_alert_check(
+        intel,
+        client,
+        ROUTER_SECRET,
+        OffsetDateTime::now_utc(),
+        &shutdown,
     )
-    .execute(&db.pool)
     .await
-    .unwrap();
+    .unwrap()
 }
 
 async fn alert_id(db: &TestDb, domain: &str) -> Uuid {
@@ -1073,6 +912,167 @@ async fn a_refused_test_mail_warns_records_nothing_and_gives_up_after_five_retri
     for secret in [revoked, OPERATOR, SECOND_OPERATOR, "made-up-alerts"] {
         assert!(!text.contains(secret), "the log shows {secret}");
     }
+
+    resend.stop();
+    app.cleanup().await;
+}
+
+/// 401 (revoked key), 403 (From domain not verified) and 429 (rate limit): one `warn` with the
+/// status each, no confirmation, no retry before the alert retry is due, then a retry with the
+/// same key.
+#[tokio::test]
+async fn refusals_warn_and_are_retried_on_the_alert_schedule() {
+    for status in [401_u16, 403, 429] {
+        let resend = MockResend::start(&[Step::Status(status)]).await;
+        let (logs, guard) = Logs::capture();
+        let app = app_with(config_with_email(&resend.url)).await;
+        let intel = app.intel.clone().unwrap();
+        let client = client(Duration::from_secs(5));
+        seed_today(&app.db, "bouncy.example", 100, 96, 4, 0).await;
+
+        check(&intel, &client).await;
+        check(&intel, &client).await;
+        assert_eq!(resend.requests().len(), 1, "{status}: retried too early");
+        assert_eq!(emailed(&app.db).await, 0, "{status}");
+        let text = logs.text();
+        let warns = text
+            .lines()
+            .filter(|line| line.contains("alert email refused by Resend; will retry"))
+            .collect::<Vec<_>>();
+        assert_eq!(warns.len(), 1, "{status}: {text}");
+        assert!(
+            warns[0].contains("WARN") && warns[0].contains(&format!("status={status}")),
+            "{}",
+            warns[0]
+        );
+        assert!(
+            warns[0].contains("sender_domain=bouncy.example"),
+            "{}",
+            warns[0]
+        );
+
+        retry_is_due(&app.db).await;
+        check(&intel, &client).await;
+        let requests = resend.requests();
+        assert_eq!(requests.len(), 2, "{status}");
+        assert_eq!(
+            requests[0].header("idempotency-key"),
+            requests[1].header("idempotency-key")
+        );
+        assert_eq!(emailed(&app.db).await, 1, "{status}");
+        for secret in [API_KEY, OPERATOR, SECOND_OPERATOR, "made-up-alerts"] {
+            assert!(
+                !logs.text().contains(secret),
+                "{status}: the log shows {secret}"
+            );
+        }
+
+        drop(guard);
+        resend.stop();
+        app.cleanup().await;
+    }
+}
+
+/// An alert is mailed only on its own UTC day: yesterday's unconfirmed alerts, attempted or
+/// not, are never tried again (and the first tick after midnight says how many there were).
+#[tokio::test]
+async fn no_attempt_after_the_alerts_utc_day() {
+    let resend = MockResend::start(&[]).await;
+    let (logs, _guard) = Logs::capture();
+    let app = app_with(config_with_email(&resend.url)).await;
+    let intel = app.intel.clone().unwrap();
+    let client = client(Duration::from_secs(5));
+    let yesterday = OffsetDateTime::now_utc().date() - time::Duration::days(1);
+    for (domain, attempted, emailed) in [
+        ("tried.example", true, false),
+        ("untried.example", false, false),
+        ("confirmed.example", true, true),
+    ] {
+        sqlx::query(
+            r#"
+            INSERT INTO intel_health_alerts (
+                id, sender_domain, day, sends, delivered, hard_bounces, complaints,
+                hard_bounce_rate, complaint_rate, created_at, email_attempted_at, emailed_at
+            ) VALUES ($1, $2, $3, 100, 96, 4, 0, 0.04, 0, now() - interval '1 day',
+                      CASE WHEN $4 THEN now() - interval '20 hours' END,
+                      CASE WHEN $5 THEN now() - interval '20 hours' END)
+            "#,
+        )
+        .bind(Uuid::new_v4())
+        .bind(domain)
+        .bind(yesterday)
+        .bind(attempted)
+        .bind(emailed)
+        .execute(&app.db.pool)
+        .await
+        .unwrap();
+    }
+
+    assert_eq!(check(&intel, &client).await, 0);
+    retry_is_due(&app.db).await;
+    check(&intel, &client).await;
+    assert_eq!(resend.requests().len(), 0, "nothing after the alert's day");
+
+    // The previous-day count: not at a process's first tick, once at its first tick after
+    // midnight, and not again that day.
+    let mut state = AlertMailState::default();
+    let now = OffsetDateTime::now_utc();
+    let before_midnight = now
+        .replace_date(yesterday)
+        .replace_time(time::macros::time!(23:58));
+    for at in [
+        before_midnight,
+        now.replace_time(time::macros::time!(00:03)),
+        now.replace_time(time::macros::time!(00:08)),
+    ] {
+        health::warn_unconfirmed_yesterday(&intel, &mut state, at)
+            .await
+            .unwrap();
+    }
+    let text = logs.text();
+    let warns = text
+        .lines()
+        .filter(|line| line.contains("alert emails of the previous UTC day were never confirmed"))
+        .collect::<Vec<_>>();
+    assert_eq!(warns.len(), 1, "{text}");
+    assert!(
+        warns[0].contains("unconfirmed=1") && warns[0].contains(&format!("day={yesterday}")),
+        "{}",
+        warns[0]
+    );
+
+    resend.stop();
+    app.cleanup().await;
+}
+
+/// Shutdown stops the mail loop between sends; the alert is left for a later attempt.
+#[tokio::test]
+async fn a_shutdown_stops_the_mail_loop_between_sends() {
+    let resend = MockResend::start(&[]).await;
+    let app = app_with(config_with_email(&resend.url)).await;
+    let intel = app.intel.clone().unwrap();
+    let client = client(Duration::from_secs(5));
+    seed_today(&app.db, "bouncy.example", 100, 96, 4, 0).await;
+    seed_today(&app.db, "also-bouncy.example", 100, 95, 5, 0).await;
+
+    let (_stop, shutting_down) = tokio::sync::watch::channel(true);
+    let raised = health::run_alert_check(
+        &intel,
+        &client,
+        ROUTER_SECRET,
+        OffsetDateTime::now_utc(),
+        &shutting_down,
+    )
+    .await
+    .unwrap();
+    assert_eq!(raised, 2);
+    assert_eq!(resend.requests().len(), 0, "no send once shutdown is set");
+
+    // The next process (no shutdown) mails both once the retry is due.
+    retry_is_due(&app.db).await;
+    check(&intel, &client).await;
+    assert_eq!(resend.requests().len(), 2);
+    assert_eq!(emailed(&app.db).await, 2);
 
     resend.stop();
     app.cleanup().await;

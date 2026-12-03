@@ -11,6 +11,7 @@ use serde::Serialize;
 use sqlx::{FromRow, PgPool};
 use std::collections::BTreeMap;
 use time::{Date, OffsetDateTime, UtcOffset};
+use tokio::sync::watch;
 use uuid::Uuid;
 
 /// Alerts need at least this many sends in the window.
@@ -278,13 +279,15 @@ struct AlertPayload<'a> {
     thresholds: Thresholds,
 }
 
-/// Records at most one alert per sender domain and UTC day (logged once, at `error`), and
-/// POSTs unconfirmed alerts to `ALERT_WEBHOOK_URL` when it is set.
+/// Records at most one alert per sender domain and UTC day (logged once, at `error`), POSTs
+/// unconfirmed alerts to `ALERT_WEBHOOK_URL` when it is set, and mails them when alert email
+/// is configured. The mail loop stops between sends once `shutdown` is set.
 pub async fn run_alert_check(
     intel: &Intel,
     client: &reqwest::Client,
     signing_secret: &str,
     now: OffsetDateTime,
+    shutdown: &watch::Receiver<bool>,
 ) -> AppResult<usize> {
     let today = utc_date(now);
     let mut raised = 0;
@@ -343,7 +346,7 @@ pub async fn run_alert_check(
         None => Ok(()),
     };
     let email = match &intel.alert_email {
-        Some(email) => email_pending(intel, client, email, today).await,
+        Some(email) => email_pending(intel, client, email, today, shutdown).await,
         None => Ok(()),
     };
     if let (Err(_), Err(error)) = (&webhook, &email) {
@@ -427,6 +430,7 @@ async fn email_pending(
     client: &reqwest::Client,
     email: &AlertEmailConfig,
     today: Date,
+    shutdown: &watch::Receiver<bool>,
 ) -> AppResult<()> {
     let pending = sqlx::query_as::<_, AlertRow>(
         r#"
@@ -453,6 +457,12 @@ async fn email_pending(
     .await?;
 
     for alert in pending {
+        // Each send may take up to the client's time-out. The alerts left are claimed, so they
+        // are tried again ALERT_RETRY_AFTER_MINUTES later, by this process or the next.
+        if *shutdown.borrow() {
+            tracing::info!("shutting down; the remaining alert emails are tried again later");
+            break;
+        }
         // Never the API key, the recipients or Resend's answer: the status only.
         let mail = AlertMail::new(&alert);
         match send_mail(client, email, &alert.id.to_string(), &mail).await {
@@ -490,6 +500,38 @@ async fn email_pending(
 #[derive(Debug, Default)]
 pub struct AlertMailState {
     test: TestMailState,
+    /// The UTC day of the last tick, to notice the first tick after midnight.
+    last_tick_day: Option<Date>,
+}
+
+/// At the first tick after midnight (in a process that ran before it), one `warn` with the
+/// number of the previous UTC day's alerts whose mail was attempted and never confirmed:
+/// they are not retried after their day.
+pub async fn warn_unconfirmed_yesterday(
+    intel: &Intel,
+    state: &mut AlertMailState,
+    now: OffsetDateTime,
+) -> AppResult<()> {
+    let today = utc_date(now);
+    let previous = state.last_tick_day.replace(today);
+    if intel.alert_email.is_none() || previous.is_none_or(|day| day >= today) {
+        return Ok(());
+    }
+    let yesterday = today - time::Duration::days(1);
+    let unconfirmed = sqlx::query_scalar::<_, i64>(
+        "SELECT count(*) FROM intel_health_alerts WHERE day = $1 AND email_attempted_at IS NOT NULL AND emailed_at IS NULL",
+    )
+    .bind(yesterday)
+    .fetch_one(&intel.pool)
+    .await?;
+    if unconfirmed > 0 {
+        tracing::warn!(
+            unconfirmed,
+            day = %yesterday,
+            "alert emails of the previous UTC day were never confirmed by Resend; they are not retried"
+        );
+    }
+    Ok(())
 }
 
 #[derive(Debug, Default)]

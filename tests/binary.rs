@@ -389,6 +389,64 @@ async fn a_half_configured_alert_email_is_logged_and_the_router_still_serves() {
     db.cleanup().await;
 }
 
+/// Alerts by email, all three set (no ALERT_EMAIL_TEST, so nothing contacts Resend): the
+/// start-up line says `alert_email=true`, there is no configuration problem, the router serves,
+/// and neither the key nor an address is logged.
+#[tokio::test]
+async fn a_start_with_alert_email_configured_says_so_and_serves() {
+    let db = TestDb::new().await;
+    let mut env = Env::for_db(&db);
+    env.extra = vec![
+        (
+            "ALERT_EMAIL_TO",
+            "made-up-operator@made-up.example, made-up-oncall@made-up.example".to_string(),
+        ),
+        (
+            "ALERT_EMAIL_FROM",
+            "Made-up <made-up-sender@made-up.example>".to_string(),
+        ),
+        (
+            "ALERT_RESEND_API_KEY",
+            "re_made_up_binary_key_0123456789".to_string(),
+        ),
+    ];
+    let mut server = Server::start(&env);
+    assert!(
+        server.wait_for("resend-router listening", Duration::from_secs(30)),
+        "{}",
+        server.log()
+    );
+    assert!(
+        server.wait_for("email intelligence enabled", Duration::from_secs(10)),
+        "{}",
+        server.log()
+    );
+    assert_eq!(get(&format!("http://{}/healthz", env.bind)).await, 204);
+    assert!(
+        server.wait_for("maintenance task started", Duration::from_secs(10)),
+        "{}",
+        server.log()
+    );
+
+    let log = server.log();
+    let started = log
+        .lines()
+        .find(|line| line.contains("email intelligence enabled"))
+        .unwrap();
+    assert!(started.contains("alert_email=true"), "{started}");
+    assert!(!log.contains("configuration problem ignored"), "{log}");
+    for value in [
+        "made-up-operator",
+        "made-up-oncall",
+        "made-up-sender",
+        "re_made_up_binary_key",
+    ] {
+        assert!(!log.contains(value), "the log shows {value}");
+    }
+    server.stop();
+    db.cleanup().await;
+}
+
 /// Round 6, S3: a second router started where one already runs stops at the port, before any
 /// worker can claim a queued delivery.
 #[tokio::test]

@@ -65,11 +65,22 @@ pub async fn run(
                 &client,
                 &config.router_signing_secret,
                 OffsetDateTime::now_utc(),
+                &shutdown,
             )
             .await
             {
                 Ok(raised) => tracing::debug!(raised, "sending health check finished"),
                 Err(error) => tracing::error!(%error, "sending health check failed"),
+            }
+
+            if let Err(error) = health::warn_unconfirmed_yesterday(
+                intel,
+                &mut alert_mail,
+                OffsetDateTime::now_utc(),
+            )
+            .await
+            {
+                tracing::warn!(%error, "cannot count the previous day's unconfirmed alert emails");
             }
 
             // ALERT_EMAIL_TEST: one test mail per marker, from the first tick on.

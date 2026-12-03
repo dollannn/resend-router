@@ -28,7 +28,7 @@ use sqlx::{
     postgres::{PgConnectOptions, PgPoolOptions},
 };
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     sync::{
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
@@ -614,4 +614,175 @@ pub async fn spawn_capture() -> Capture {
         received,
         server,
     }
+}
+
+// Resend's POST /emails, mocked for the alert-email tests.
+
+pub const ALERT_OPERATOR: &str = "made-up-operator@made-up-ops.example";
+pub const ALERT_SECOND_OPERATOR: &str = "made-up-oncall@made-up-ops.example";
+pub const ALERT_FROM: &str = "Made-up Router <made-up-alerts@alerts.example>";
+pub const ALERT_API_KEY: &str = "re_made_up_test_key_0123456789";
+
+/// What the mock does with the next new mail (a request whose key it has not seen).
+#[derive(Debug, Clone, Copy)]
+pub enum Step {
+    /// Answers this status; a 2xx sends the mail.
+    Status(u16),
+    /// Sends the mail but answers only after this long (past the client's time-out).
+    SendThenStall(Duration),
+}
+
+#[derive(Debug, Clone)]
+pub struct Request {
+    pub headers: HeaderMap,
+    pub body: Value,
+}
+
+impl Request {
+    pub fn header(&self, name: &str) -> Option<String> {
+        self.headers
+            .get(name)
+            .map(|value| value.to_str().unwrap().to_string())
+    }
+}
+
+#[derive(Default)]
+pub struct MockState {
+    requests: Vec<Request>,
+    script: VecDeque<Step>,
+    /// Idempotency key -> the body of the mail sent under it.
+    sent: HashMap<String, Value>,
+}
+
+pub struct MockResend {
+    pub url: String,
+    state: Arc<Mutex<MockState>>,
+    server: JoinHandle<()>,
+}
+
+impl MockResend {
+    pub async fn start(script: &[Step]) -> Self {
+        async fn emails(
+            State(state): State<Arc<Mutex<MockState>>>,
+            headers: HeaderMap,
+            body: Bytes,
+        ) -> (StatusCode, String) {
+            let body = serde_json::from_slice::<Value>(&body).unwrap_or(Value::Null);
+            let key = headers
+                .get("idempotency-key")
+                .and_then(|value| value.to_str().ok())
+                .map(ToString::to_string);
+            let step = {
+                let mut state = state.lock().unwrap();
+                state.requests.push(Request {
+                    headers: headers.clone(),
+                    body: body.clone(),
+                });
+                if headers
+                    .get("authorization")
+                    .and_then(|value| value.to_str().ok())
+                    != Some(format!("Bearer {ALERT_API_KEY}").as_str())
+                {
+                    return (StatusCode::UNAUTHORIZED, "{}".to_string());
+                }
+                if let Some(key) = &key
+                    && let Some(first) = state.sent.get(key)
+                {
+                    // Resend answers a repeated key with the first result, or 409 when the
+                    // body differs.
+                    return if *first == body {
+                        (StatusCode::OK, format!(r#"{{"id":"{key}"}}"#))
+                    } else {
+                        (StatusCode::CONFLICT, "{}".to_string())
+                    };
+                }
+                let step = state.script.pop_front().unwrap_or(Step::Status(200));
+                let sends = match step {
+                    Step::Status(status) => (200..300).contains(&status),
+                    Step::SendThenStall(_) => true,
+                };
+                if sends {
+                    let key = key.clone().unwrap_or_else(|| Uuid::new_v4().to_string());
+                    state.sent.insert(key, body);
+                }
+                step
+            };
+            match step {
+                Step::Status(status) => (
+                    StatusCode::from_u16(status).unwrap(),
+                    r#"{"id":"made-up-email-id"}"#.to_string(),
+                ),
+                Step::SendThenStall(stall) => {
+                    tokio::time::sleep(stall).await;
+                    (StatusCode::OK, r#"{"id":"made-up-email-id"}"#.to_string())
+                }
+            }
+        }
+
+        let state = Arc::new(Mutex::new(MockState {
+            script: script.iter().copied().collect(),
+            ..MockState::default()
+        }));
+        let router = Router::new()
+            .route("/emails", post(emails))
+            .with_state(Arc::clone(&state));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/emails", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+        Self { url, state, server }
+    }
+
+    pub fn requests(&self) -> Vec<Request> {
+        self.state.lock().unwrap().requests.clone()
+    }
+
+    pub fn sent(&self) -> HashMap<String, Value> {
+        self.state.lock().unwrap().sent.clone()
+    }
+
+    pub fn stop(self) {
+        self.server.abort();
+    }
+}
+
+/// Adds to today's sender numbers (the recorder may have written the row already).
+pub async fn seed_today(
+    db: &TestDb,
+    domain: &str,
+    sent: i64,
+    delivered: i64,
+    hard: i64,
+    complaints: i64,
+) {
+    sqlx::query(
+        r#"
+        INSERT INTO intel_sender_daily (sender_domain, day, sent, delivered, hard_bounces, complaints)
+        VALUES ($1, (now() AT TIME ZONE 'utc')::date, $2, $3, $4, $5)
+        ON CONFLICT (sender_domain, day) DO UPDATE SET
+            sent = intel_sender_daily.sent + EXCLUDED.sent,
+            delivered = intel_sender_daily.delivered + EXCLUDED.delivered,
+            hard_bounces = intel_sender_daily.hard_bounces + EXCLUDED.hard_bounces,
+            complaints = intel_sender_daily.complaints + EXCLUDED.complaints
+        "#,
+    )
+    .bind(domain)
+    .bind(sent)
+    .bind(delivered)
+    .bind(hard)
+    .bind(complaints)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+}
+
+/// As if `ALERT_RETRY_AFTER_MINUTES` had passed since the last attempt.
+pub async fn retry_is_due(db: &TestDb) {
+    sqlx::query(
+        "UPDATE intel_health_alerts SET email_attempted_at = email_attempted_at - interval '5 minutes', notify_attempted_at = notify_attempted_at - interval '5 minutes'",
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap();
 }

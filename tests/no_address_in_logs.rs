@@ -1,9 +1,15 @@
 //! Constraint 4 for logs: run webhooks and checks with every log level on and look for the
-//! address in the output. Its own test binary, because it installs the global subscriber.
+//! address in the output; then alert mail (sent, failed, its bounce, a test mail), looking for
+//! the API key and the operator addresses. Its own test binary, because it installs the global subscriber.
 
 mod common;
 
-use common::{AppOptions, StubAnswer, event_body, spawn_app, throwaway_records};
+use common::{
+    ALERT_API_KEY, ALERT_FROM, ALERT_OPERATOR, ALERT_SECOND_OPERATOR, AppOptions, MockResend,
+    ROUTER_SECRET, Step, StubAnswer, event_body, intel_config, retry_is_due, seed_today, spawn_app,
+    throwaway_records,
+};
+use resend_router::{config::AlertEmailConfig, intel::health};
 use std::{
     io::Write,
     sync::{Arc, Mutex},
@@ -143,6 +149,83 @@ async fn logs_never_contain_the_address() {
     assert!(logs.contains("unknown bounce type"));
     assert!(logs.contains("client=\"test-product\"") || logs.contains("client=test-product"));
     assert!(!logs.contains(local), "an address leaked into the logs");
+    app.cleanup().await;
 
+    // Alert mail, failed then sent, its own bounce coming back, and a test mail: neither the
+    // API key nor a To address (nor the From address) reaches the logs.
+    let resend = MockResend::start(&[Step::Status(500)]).await;
+    let mut config = intel_config();
+    config.alert_email = Some(AlertEmailConfig {
+        to: vec![
+            ALERT_OPERATOR.to_string(),
+            ALERT_SECOND_OPERATOR.to_string(),
+        ],
+        from: ALERT_FROM.to_string(),
+        api_key: ALERT_API_KEY.to_string(),
+        api_url: resend.url.clone(),
+        test_marker: Some("2026-12-03".to_string()),
+    });
+    let app = spawn_app(AppOptions {
+        intel_config: Some(config),
+        ..AppOptions::default()
+    })
+    .await;
+    let intel = app.intel.clone().unwrap();
+    let client = reqwest::Client::new();
+    let (_keep, shutdown) = tokio::sync::watch::channel(false);
+    seed_today(&app.db, "bouncy.example", 100, 96, 4, 0).await;
+    for _ in 0..2 {
+        health::run_alert_check(
+            &intel,
+            &client,
+            ROUTER_SECRET,
+            time::OffsetDateTime::now_utc(),
+            &shutdown,
+        )
+        .await
+        .unwrap();
+        retry_is_due(&app.db).await;
+    }
+    health::run_alert_test(
+        &intel,
+        &client,
+        &mut health::AlertMailState::default(),
+        std::time::Instant::now(),
+    )
+    .await
+    .unwrap();
+    let mut bounce: serde_json::Value = serde_json::from_slice(&event_body(
+        "email.bounced",
+        ALERT_FROM,
+        ALERT_OPERATOR,
+        Some("Permanent"),
+    ))
+    .unwrap();
+    bounce["data"]["tags"] = serde_json::json!({ "resend_router": "sending_health_alert" });
+    app.post_webhook("msg_alert_bounce", &serde_json::to_vec(&bounce).unwrap())
+        .await;
+    assert_eq!(resend.requests().len(), 3);
+
+    let logs = String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap();
+    for expected in [
+        "alert email refused by Resend; will retry",
+        "alert email sent",
+        "alert test email sent",
+        "the router's alert mail bounced",
+    ] {
+        assert!(logs.contains(expected), "missing {expected:?}");
+    }
+    for secret in [
+        ALERT_API_KEY,
+        ALERT_OPERATOR,
+        ALERT_SECOND_OPERATOR,
+        "made-up-operator",
+        "made-up-oncall",
+        "made-up-alerts",
+    ] {
+        assert!(!logs.contains(secret), "the logs show {secret}");
+    }
+
+    resend.stop();
     app.cleanup().await;
 }
